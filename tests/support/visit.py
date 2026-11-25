@@ -1,8 +1,12 @@
 """Test helpers for realistic Visit and VisitDetector records."""
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from math import nan
 from typing import Any
+
+import numpy as np
+from astropy.table import Table
 
 from obsforge.models import VisitDetectorUpsert, VisitUpsert
 
@@ -13,7 +17,9 @@ __all__ = [
     "SECOND_DETECTOR_ID",
     "SECOND_INSTRUMENT",
     "VISIT_ID",
+    "make_visit_detector_table",
     "make_visit_detector_upsert",
+    "make_visit_table",
     "make_visit_upsert",
 ]
 
@@ -26,6 +32,8 @@ CCD_VISIT_ID = 51598396771
 
 _EXP_MIDPT = datetime(2026, 11, 5, 4, 40, 22, 317658)
 _OBS_START = datetime(2026, 11, 5, 4, 40, 7, 317396)
+_EXP_MIDPT_NS = np.datetime64("2026-11-05T04:40:22.317658362", "ns")
+_OBS_START_NS = np.datetime64("2026-11-05T04:40:07.317396817", "ns")
 
 _VISIT_VALUES: dict[str, Any] = {
     "visitId": VISIT_ID,
@@ -126,6 +134,95 @@ _VISIT_DETECTOR_VALUES: dict[str, Any] = {
     "wcsPreliminaryVisitPointingResidual": 0.24023500314399332,
 }
 
+_VISIT_DTYPES = {
+    "visitId": "int64",
+    "visit": "int64",
+    "physical_filter": "U4",
+    "band": "U1",
+    "ra": "float64",
+    "dec": "float64",
+    "decl": "float64",
+    "skyRotation": "float64",
+    "azimuth": "float64",
+    "altitude": "float64",
+    "zenithDistance": "float64",
+    "airmass": "float64",
+    "expTime": "float64",
+    "expMidpt": "datetime64[ns]",
+    "expMidptMJD": "float64",
+    "obsStart": "datetime64[ns]",
+    "obsStartMJD": "float64",
+}
+
+_FLOAT32_DETECTOR_COLUMNS = {
+    "pixelScale",
+    "zenithDistance",
+    "expTime",
+    "zeroPoint",
+    "psfSigma",
+    "psfArea",
+    "psfIxx",
+    "psfIyy",
+    "psfIxy",
+    "skyBg",
+    "skyNoise",
+    "psfAdaptiveThresholdValue",
+    "psfAdaptiveIncludeThresholdMultiplier",
+    "shapeletsOnlyIqScore",
+    "shapeletsIqScore",
+    "centroidDiffShapeletsVsSlotMedian",
+    "shapeletsStarEMedian",
+    "shapeletsStarUnNormalizedEMedian",
+    "refCatSourceDensity",
+    "astromOffsetMean",
+    "astromOffsetStd",
+    "psfStarDeltaE1Median",
+    "psfStarDeltaE2Median",
+    "psfStarDeltaE1Scatter",
+    "psfStarDeltaE2Scatter",
+    "psfStarDeltaSizeMedian",
+    "psfStarDeltaSizeScatter",
+    "psfStarScaledDeltaSizeScatter",
+    "psfTraceRadiusDelta",
+    "psfApFluxDelta",
+    "psfApCorrSigmaScaledDelta",
+    "maxDistToNearestPsf",
+    "starEMedian",
+    "starUnNormalizedEMedian",
+    "starComa1Median",
+    "starComa2Median",
+    "starTrefoil1Median",
+    "starTrefoil2Median",
+    "starKurtosisMedian",
+    "starE41Median",
+    "starE42Median",
+    "effTime",
+    "effTimePsfSigmaScale",
+    "effTimeSkyBgScale",
+    "effTimeZeroPointScale",
+    "magLim",
+}
+_INT32_DETECTOR_COLUMNS = {"nShapeletsStar", "nPsfStar", "xSize", "ySize"}
+_INT64_DETECTOR_COLUMNS = {"detectorId", "visitId", "ccdVisitId", "detector"}
+_DATETIME_DETECTOR_COLUMNS = {"expMidpt", "obsStart"}
+
+_VISIT_DETECTOR_DTYPES = {
+    name: (
+        "U32"
+        if name in {"physical_filter", "band"}
+        else "float32"
+        if name in _FLOAT32_DETECTOR_COLUMNS
+        else "int32"
+        if name in _INT32_DETECTOR_COLUMNS
+        else "int64"
+        if name in _INT64_DETECTOR_COLUMNS
+        else "datetime64[ns]"
+        if name in _DATETIME_DETECTOR_COLUMNS
+        else "float64"
+    )
+    for name in _VISIT_DETECTOR_VALUES
+}
+
 
 def make_visit_upsert(**overrides: Any) -> VisitUpsert:
     """Make a complete, production-shaped Visit upsert model."""
@@ -139,3 +236,41 @@ def make_visit_detector_upsert(**overrides: Any) -> VisitDetectorUpsert:
     return VisitDetectorUpsert.model_validate(
         _VISIT_DETECTOR_VALUES | {"instrument": INSTRUMENT} | overrides
     )
+
+
+def make_visit_table(
+    *, rows: Sequence[Mapping[str, Any]] | None = None
+) -> Table:
+    """Make a dtype-accurate Astropy visit table from row overrides."""
+    defaults = _VISIT_VALUES | {
+        "expMidpt": _EXP_MIDPT_NS,
+        "obsStart": _OBS_START_NS,
+    }
+    return _make_table(defaults, _VISIT_DTYPES, rows)
+
+
+def make_visit_detector_table(
+    *, rows: Sequence[Mapping[str, Any]] | None = None
+) -> Table:
+    """Make a dtype-accurate Astropy detector table from row overrides."""
+    defaults = _VISIT_DETECTOR_VALUES | {
+        "expMidpt": _EXP_MIDPT_NS,
+        "obsStart": _OBS_START_NS,
+    }
+    return _make_table(defaults, _VISIT_DETECTOR_DTYPES, rows)
+
+
+def _make_table(
+    defaults: Mapping[str, Any],
+    dtypes: Mapping[str, str],
+    rows: Sequence[Mapping[str, Any]] | None,
+) -> Table:
+    row_overrides = rows if rows is not None else [{}]
+    columns = {
+        name: np.asarray(
+            [row.get(name, default) for row in row_overrides],
+            dtype=dtypes[name],
+        )
+        for name, default in defaults.items()
+    }
+    return Table(columns)
