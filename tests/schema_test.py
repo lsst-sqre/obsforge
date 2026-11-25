@@ -9,10 +9,14 @@ import pytest
 from safir.database import create_database_engine, drop_database
 from sqlalchemy import (
     DDL,
+    DOUBLE_PRECISION,
+    REAL,
     BigInteger,
     DateTime,
     Float,
+    ForeignKeyConstraint,
     Integer,
+    String,
     Table,
     Text,
     UniqueConstraint,
@@ -22,12 +26,15 @@ from sqlalchemy import (
 )
 
 from obsforge.config import config
+from obsforge.models import VisitDetectorUpsert, VisitUpsert
 from obsforge.schema import (
     EnrichmentJob,
     EnrichmentJobPhase,
     ObsCore,
     SchedulerObservatoryState,
     SchemaBase,
+    Visit,
+    VisitDetector,
 )
 
 
@@ -57,12 +64,43 @@ async def test_schema_migrations() -> None:
             check=True,
             cwd=alembic_config_path.parent,
         )
+
         async with engine.connect() as connection:
             ivoa_tables = await connection.run_sync(
                 lambda conn: inspect(conn).get_table_names(schema="ivoa")
             )
         assert "obscore" in ivoa_tables
         assert "ObsCore" not in ivoa_tables
+
+        async with engine.connect() as connection:
+            visit_key = await connection.run_sync(
+                lambda conn: inspect(conn).get_pk_constraint("visit")
+            )
+            detector_key = await connection.run_sync(
+                lambda conn: inspect(conn).get_pk_constraint("visitdetector")
+            )
+            visit_uniques = await connection.run_sync(
+                lambda conn: inspect(conn).get_unique_constraints("visit")
+            )
+            foreign_keys = await connection.run_sync(
+                lambda conn: inspect(conn).get_foreign_keys("visitdetector")
+            )
+        assert visit_key["constrained_columns"] == ["instrument", "visitid"]
+        assert detector_key["constrained_columns"] == [
+            "instrument",
+            "visitid",
+            "detectorid",
+        ]
+        assert [key["column_names"] for key in visit_uniques] == [
+            ["instrument", "visit"]
+        ]
+        assert len(foreign_keys) == 1
+        assert foreign_keys[0]["constrained_columns"] == [
+            "instrument",
+            "visitid",
+        ]
+        assert foreign_keys[0]["referred_table"] == "visit"
+        assert foreign_keys[0]["referred_columns"] == ["instrument", "visitid"]
     finally:
         await engine.dispose()
 
@@ -246,6 +284,200 @@ def test_obscore_column_info() -> None:
         "description": "Identifier for CCD within the LSSTCam focal plane",
         "ucd": "meta.id;instr.det",
     }
+
+
+def test_visit_tables_registered() -> None:
+    assert SchemaBase.metadata.tables["visit"] is Visit.__table__
+    assert (
+        SchemaBase.metadata.tables["visitdetector"] is VisitDetector.__table__
+    )
+
+
+@pytest.mark.parametrize(
+    ("orm_type", "record_type"),
+    [(Visit, VisitUpsert), (VisitDetector, VisitDetectorUpsert)],
+)
+def test_visit_sql_names_match_lowercase_record_fields(
+    orm_type: type[Visit | VisitDetector],
+    record_type: type[VisitUpsert | VisitDetectorUpsert],
+) -> None:
+    assert {
+        prop.key: prop.columns[0].name
+        for prop in orm_type.__mapper__.column_attrs
+    } == {name: name.lower() for name in record_type.model_fields}
+
+
+def test_visit_columns_and_types() -> None:
+    columns = Visit.__table__.columns
+    assert set(columns.keys()) == {
+        "instrument",
+        "visitid",
+        "visit",
+        "physical_filter",
+        "band",
+        "ra",
+        "dec",
+        "decl",
+        "skyrotation",
+        "azimuth",
+        "altitude",
+        "zenithdistance",
+        "airmass",
+        "exptime",
+        "expmidpt",
+        "expmidptmjd",
+        "obsstart",
+        "obsstartmjd",
+    }
+    assert isinstance(columns["instrument"].type, Text)
+    assert isinstance(columns["visitid"].type, BigInteger)
+    assert isinstance(columns["visit"].type, BigInteger)
+    assert isinstance(columns["ra"].type, DOUBLE_PRECISION)
+    assert isinstance(columns["expmidpt"].type, DateTime)
+    assert columns["expmidpt"].type.timezone is False
+    assert isinstance(columns["physical_filter"].type, String)
+    assert columns["physical_filter"].type.length == 4
+    assert isinstance(columns["band"].type, String)
+    assert columns["band"].type.length == 1
+    required = {"instrument", "visitid", "visit"}
+    for name, column in columns.items():
+        assert column.nullable is (name not in required)
+
+
+def test_visit_detector_columns_and_types() -> None:
+    columns = VisitDetector.__table__.columns
+    assert set(columns.keys()) == {
+        "instrument",
+        "detectorid",
+        "visitid",
+        "physical_filter",
+        "band",
+        "ra",
+        "dec",
+        "pixelscale",
+        "zenithdistance",
+        "exptime",
+        "zeropoint",
+        "psfsigma",
+        "psfarea",
+        "psfixx",
+        "psfiyy",
+        "psfixy",
+        "skybg",
+        "skynoise",
+        "psfadaptivethresholdvalue",
+        "psfadaptiveincludethresholdmultiplier",
+        "nshapeletsstar",
+        "shapeletsonlyiqscore",
+        "shapeletsiqscore",
+        "centroiddiffshapeletsvsslotmedian",
+        "shapeletsstaremedian",
+        "shapeletsstarunnormalizedemedian",
+        "refcatsourcedensity",
+        "astromoffsetmean",
+        "astromoffsetstd",
+        "npsfstar",
+        "psfstardeltae1median",
+        "psfstardeltae2median",
+        "psfstardeltae1scatter",
+        "psfstardeltae2scatter",
+        "psfstardeltasizemedian",
+        "psfstardeltasizescatter",
+        "psfstarscaleddeltasizescatter",
+        "psftraceradiusdelta",
+        "psfapfluxdelta",
+        "psfapcorrsigmascaleddelta",
+        "maxdisttonearestpsf",
+        "staremedian",
+        "starunnormalizedemedian",
+        "starcoma1median",
+        "starcoma2median",
+        "startrefoil1median",
+        "startrefoil2median",
+        "starkurtosismedian",
+        "stare41median",
+        "stare42median",
+        "efftime",
+        "efftimepsfsigmascale",
+        "efftimeskybgscale",
+        "efftimezeropointscale",
+        "maglim",
+        "decl",
+        "ccdvisitid",
+        "detector",
+        "seeing",
+        "skyrotation",
+        "expmidpt",
+        "expmidptmjd",
+        "obsstart",
+        "obsstartmjd",
+        "darktime",
+        "xsize",
+        "ysize",
+        "llcra",
+        "llcdec",
+        "ulcra",
+        "ulcdec",
+        "urcra",
+        "urcdec",
+        "lrcra",
+        "lrcdec",
+        "wcspreliminarydetectorpointingresidual",
+        "wcspreliminaryvisitpointingresidual",
+    }
+    assert isinstance(columns["instrument"].type, Text)
+    assert isinstance(columns["detectorid"].type, BigInteger)
+    assert isinstance(columns["visitid"].type, BigInteger)
+    assert isinstance(columns["npsfstar"].type, Integer)
+    assert isinstance(columns["pixelscale"].type, REAL)
+    assert isinstance(columns["decl"].type, DOUBLE_PRECISION)
+    assert isinstance(columns["physical_filter"].type, String)
+    assert columns["physical_filter"].type.length == 32
+    assert isinstance(columns["band"].type, String)
+    assert columns["band"].type.length == 32
+    assert isinstance(columns["expmidpt"].type, DateTime)
+    assert columns["expmidpt"].type.timezone is False
+    required = {"instrument", "detectorid", "visitid", "detector"}
+    for name, column in columns.items():
+        assert column.nullable is (name not in required)
+
+
+def test_visit_constraints_and_indexes() -> None:
+    visit_table = cast("Table", Visit.__table__)
+    assert [column.name for column in visit_table.primary_key.columns] == [
+        "instrument",
+        "visitid",
+    ]
+    visit_uniques = {
+        constraint.name: constraint
+        for constraint in visit_table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert [
+        column.name
+        for column in visit_uniques["visit_instrument_visit_key"].columns
+    ] == ["instrument", "visit"]
+
+    detector_table = cast("Table", VisitDetector.__table__)
+    assert [column.name for column in detector_table.primary_key.columns] == [
+        "instrument",
+        "visitid",
+        "detectorid",
+    ]
+    assert not any(
+        isinstance(constraint, UniqueConstraint)
+        for constraint in detector_table.constraints
+    )
+    foreign_keys = [
+        constraint
+        for constraint in detector_table.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    ]
+    assert len(foreign_keys) == 1
+    assert [
+        element.target_fullname for element in foreign_keys[0].elements
+    ] == ["visit.instrument", "visit.visitid"]
+    assert not detector_table.indexes
 
 
 def test_scheduler_observatory_state_schema() -> None:
