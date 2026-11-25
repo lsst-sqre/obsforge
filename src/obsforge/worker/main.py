@@ -19,7 +19,7 @@ __all__ = ["WorkerSettings", "shutdown", "startup"]
 
 
 class _WorkerObsCoreSettings(BaseModel):
-    """Required settings for worker ObsCore enrichment."""
+    """Required settings for worker Butler enrichment."""
 
     butler_repository: HttpUrl | Path
     butler_access_token: SecretStr
@@ -39,11 +39,15 @@ def _initialize_obscore_context(
         ButlerConfig(str(settings.obscore_config))
     )
     ctx["obscore_dataset_type"] = config.obscore_dataset_type
+    ctx["visit_dataset_type"] = config.visit_dataset_type
+    ctx["visit_detector_dataset_type"] = config.visit_detector_dataset_type
     ctx["butler_access_token"] = settings.butler_access_token
     logger.info(
-        "Initialized ObsCore enrichment resources",
+        "Initialized Butler enrichment resources",
         butler_label=config.butler_label,
         obscore_dataset_type=config.obscore_dataset_type,
+        visit_dataset_type=config.visit_dataset_type,
+        visit_detector_dataset_type=config.visit_detector_dataset_type,
     )
 
 
@@ -74,6 +78,8 @@ async def shutdown(ctx: dict[Any, Any]) -> None:
     ctx.pop("labeled_butler_factory", None)
     ctx.pop("obscore_config", None)
     ctx.pop("obscore_dataset_type", None)
+    ctx.pop("visit_dataset_type", None)
+    ctx.pop("visit_detector_dataset_type", None)
     ctx.pop("butler_access_token", None)
     await db_session_dependency.aclose()
     logger.info("Worker shutdown complete")

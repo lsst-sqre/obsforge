@@ -13,8 +13,17 @@ from safir.dependencies.db_session import db_session_dependency
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
-from obsforge.adapters import MissingObsCoreDatasetError
+from obsforge.adapters import (
+    ButlerDatasetInstrumentError,
+    ButlerVisitRecords,
+    MissingObsCoreDatasetError,
+    VisitNotFoundInDatasetError,
+)
 from obsforge.config import config
+from obsforge.exceptions import (
+    UnknownObsCoreRecordError,
+    UnknownVisitRecordError,
+)
 from obsforge.models import ObsCoreUpsert, VisitRegistration
 from obsforge.schema import EnrichmentJobPhase
 from obsforge.services import ObsCoreService
@@ -22,12 +31,55 @@ from obsforge.storage import (
     DuplicateObsCoreBatchError,
     EnrichmentJobStore,
     ObsCoreStore,
+    VisitDetectorStore,
+    VisitStore,
 )
 from obsforge.worker import main as worker_main
 from obsforge.worker.functions import enrichment
 from obsforge.worker.main import WorkerSettings
-from tests.support.obscore import make_obscore_upsert
+from tests.support.butler import FakeButler, FakeButlerFactory
+from tests.support.obscore import DATASET_ID, make_obscore_upsert
 from tests.support.registration import make_visit_registration
+from tests.support.visit import (
+    CCD_VISIT_ID,
+    DETECTOR_ID,
+    INSTRUMENT,
+    SECOND_DETECTOR_ID,
+    SECOND_INSTRUMENT,
+    VISIT_ID,
+    make_visit_detector_table,
+    make_visit_detector_upsert,
+    make_visit_table,
+    make_visit_upsert,
+)
+
+
+def make_enrichment_registration(
+    visit: int,
+    *,
+    instrument: str = INSTRUMENT,
+    visit_dataset_type: str = "visit_table",
+    visit_detector_dataset_type: str = "visit_detector_table",
+) -> VisitRegistration:
+    """Make a registration containing every required dataset type."""
+    return make_visit_registration(
+        instrument=instrument,
+        visit=visit,
+        datasets=[
+            {
+                "dataset_type": "preliminary_visit_image",
+                "id": DATASET_ID,
+            },
+            {
+                "dataset_type": visit_dataset_type,
+                "id": "01a1b340-154e-7fce-b26c-b671f660788f",
+            },
+            {
+                "dataset_type": visit_detector_dataset_type,
+                "id": "01a1b340-154e-7fce-b26c-b671f6607890",
+            },
+        ],
+    )
 
 
 @pytest.mark.asyncio
@@ -36,8 +88,11 @@ async def test_run_enrichment_marks_completed(
 ) -> None:
     """Test a successful worker job."""
     adapter_instances: list[Any] = []
+    butler_adapter_instances: list[Any] = []
     batch_calls: list[list[str]] = []
     real_obscore_service = ObsCoreService
+    visit_dataset_type = "custom_visit"
+    visit_detector_dataset_type = "custom_visit_detector"
 
     class FakeDaxObsCoreAdapter:
         def __init__(
@@ -63,10 +118,14 @@ async def test_run_enrichment_marks_completed(
             self.registration = registration
             dataset_id = str(registration.datasets[0].id)
             yield make_obscore_upsert(
-                obs_id=f"{dataset_id}-125", lsst_detector=125
+                obs_id=f"{dataset_id}-125",
+                lsst_visit=registration.visit,
+                lsst_detector=125,
             )
             yield make_obscore_upsert(
-                obs_id=f"{dataset_id}-126", lsst_detector=126
+                obs_id=f"{dataset_id}-126",
+                lsst_visit=registration.visit,
+                lsst_detector=126,
             )
 
     class SpyObsCoreService:
@@ -83,12 +142,49 @@ async def test_run_enrichment_marks_completed(
             batch_calls.append([record.obs_id for record in records])
             return await self._delegate.upsert_many(records)
 
+    class FakeButlerAdapter:
+        def __init__(
+            self,
+            *,
+            butler_factory: Any,
+            butler_label: str,
+            access_token: str,
+            visit_dataset_type: str,
+            visit_detector_dataset_type: str,
+        ) -> None:
+            self.butler_factory = butler_factory
+            self.butler_label = butler_label
+            self.access_token = access_token
+            self.visit_dataset_type = visit_dataset_type
+            self.visit_detector_dataset_type = visit_detector_dataset_type
+            self.registration: VisitRegistration | None = None
+            butler_adapter_instances.append(self)
+
+        def fetch_visit_records(
+            self, registration: VisitRegistration
+        ) -> ButlerVisitRecords:
+            self.registration = registration
+            visit = make_visit_upsert()
+            detectors = [
+                make_visit_detector_upsert(),
+                make_visit_detector_upsert(
+                    detectorId=SECOND_DETECTOR_ID,
+                    detector=SECOND_DETECTOR_ID,
+                    ccdVisitId=CCD_VISIT_ID + 1,
+                ),
+            ]
+            return ButlerVisitRecords(visit=visit, detectors=detectors)
+
     store = EnrichmentJobStore(db_session)
-    created = await store.add_or_get(
-        make_visit_registration(visit=20260327123456)
+    registration = make_enrichment_registration(
+        VISIT_ID,
+        visit_dataset_type=visit_dataset_type,
+        visit_detector_dataset_type=visit_detector_dataset_type,
     )
+    created = await store.add_or_get(registration)
     await store.mark_queued(created.id)
     monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+    monkeypatch.setattr(enrichment, "ButlerAdapter", FakeButlerAdapter)
     monkeypatch.setattr(enrichment, "ObsCoreService", SpyObsCoreService)
 
     await enrichment.run_enrichment(
@@ -97,6 +193,8 @@ async def test_run_enrichment_marks_completed(
             "labeled_butler_factory": object(),
             "obscore_config": object(),
             "obscore_dataset_type": "preliminary_visit_image",
+            "visit_dataset_type": visit_dataset_type,
+            "visit_detector_dataset_type": visit_detector_dataset_type,
             "butler_access_token": SecretStr("worker-token"),
         },
         created.id,
@@ -110,9 +208,16 @@ async def test_run_enrichment_marks_completed(
     assert adapter_instances[0].butler_label == config.butler_label
     assert adapter_instances[0].dataset_type == "preliminary_visit_image"
     assert adapter_instances[0].access_token == "worker-token"
-    assert adapter_instances[0].registration == make_visit_registration(
-        visit=20260327123456
+    assert adapter_instances[0].registration == registration
+    assert len(butler_adapter_instances) == 1
+    assert butler_adapter_instances[0].butler_label == config.butler_label
+    assert butler_adapter_instances[0].access_token == "worker-token"
+    assert butler_adapter_instances[0].visit_dataset_type == visit_dataset_type
+    assert (
+        butler_adapter_instances[0].visit_detector_dataset_type
+        == visit_detector_dataset_type
     )
+    assert butler_adapter_instances[0].registration == registration
 
     dataset_id = str(created.registration_payload["datasets"][0]["id"])
     obs_ids = [f"{dataset_id}-125", f"{dataset_id}-126"]
@@ -124,6 +229,145 @@ async def test_run_enrichment_marks_completed(
     assert first.lsst_detector == 125
     assert second.obs_id == obs_ids[1]
     assert second.lsst_detector == 126
+    visit = await VisitStore(db_session).get_by_visit_id(INSTRUMENT, VISIT_ID)
+    assert visit.visit == VISIT_ID
+    assert visit.physical_filter == "r_57"
+    detectors = await VisitDetectorStore(db_session).get_by_visit_id(
+        INSTRUMENT, VISIT_ID
+    )
+    assert [detector.detector for detector in detectors] == [
+        DETECTOR_ID,
+        SECOND_DETECTOR_ID,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second_instrument", "second_visit_id"),
+    [(INSTRUMENT, VISIT_ID + 1), (SECOND_INSTRUMENT, VISIT_ID)],
+)
+async def test_enrich_visit_preserves_shared_detector_history(
+    app: FastAPI,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    second_instrument: str,
+    second_visit_id: int,
+) -> None:
+    """Test re-enrichment updates just one visit's detector records."""
+    observations = {
+        (INSTRUMENT, VISIT_ID): ("r", "r_57", 1.8),
+        (second_instrument, second_visit_id): ("r", "r_57", 2.0),
+    }
+
+    class FakeDaxObsCoreAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def iter_visit_records(
+            self, registration: VisitRegistration
+        ) -> Iterator[ObsCoreUpsert]:
+            instrument = registration.instrument
+            visit_id = registration.visit
+            band, physical_filter, _ = observations[instrument, visit_id]
+            yield make_obscore_upsert(
+                obs_id=f"obscore-{instrument}-{visit_id}",
+                instrument_name=instrument,
+                lsst_visit=visit_id,
+                lsst_band=band,
+                lsst_filter=physical_filter,
+            )
+
+    class FakeButlerAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fetch_visit_records(
+            self, registration: VisitRegistration
+        ) -> ButlerVisitRecords:
+            visit_id = registration.visit
+            instrument = registration.instrument
+            band, physical_filter, seeing = observations[instrument, visit_id]
+            return ButlerVisitRecords(
+                visit=make_visit_upsert(
+                    instrument=instrument,
+                    visitId=visit_id,
+                    visit=visit_id,
+                    physical_filter=physical_filter,
+                    band=band,
+                ),
+                detectors=[
+                    make_visit_detector_upsert(
+                        instrument=instrument,
+                        visitId=visit_id,
+                        ccdVisitId=CCD_VISIT_ID + (visit_id - VISIT_ID),
+                        physical_filter=physical_filter,
+                        band=band,
+                        seeing=seeing,
+                    )
+                ],
+            )
+
+    jobs = EnrichmentJobStore(db_session)
+    first_job = await jobs.add_or_get(make_enrichment_registration(VISIT_ID))
+    second_job = await jobs.add_or_get(
+        make_enrichment_registration(
+            second_visit_id, instrument=second_instrument
+        )
+    )
+    monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+    monkeypatch.setattr(enrichment, "ButlerAdapter", FakeButlerAdapter)
+    context = {
+        "labeled_butler_factory": object(),
+        "obscore_config": object(),
+        "obscore_dataset_type": "preliminary_visit_image",
+        "visit_dataset_type": "visit_table",
+        "visit_detector_dataset_type": "visit_detector_table",
+        "butler_access_token": SecretStr("worker-token"),
+    }
+
+    await enrichment.enrich_visit(
+        first_job.id, session=db_session, context=context
+    )
+    await enrichment.enrich_visit(
+        second_job.id, session=db_session, context=context
+    )
+    observations[INSTRUMENT, VISIT_ID] = ("i", "i_39", 1.9)
+    await enrichment.enrich_visit(
+        first_job.id, session=db_session, context=context
+    )
+
+    obscore = await ObsCoreStore(db_session).get_by_obs_id(
+        f"obscore-{INSTRUMENT}-{VISIT_ID}"
+    )
+    assert obscore.lsst_band == "i"
+    visit_store = VisitStore(db_session)
+    first_visit = await visit_store.get_by_visit_id(INSTRUMENT, VISIT_ID)
+    second_visit = await visit_store.get_by_visit_id(
+        second_instrument, second_visit_id
+    )
+    assert first_visit.band == "i"
+    assert second_visit.band == "r"
+    detector_store = VisitDetectorStore(db_session)
+    first = await detector_store.get_by_visit_id(INSTRUMENT, VISIT_ID)
+    second = await detector_store.get_by_visit_id(
+        second_instrument, second_visit_id
+    )
+    assert len(first) == len(second) == 1
+    assert first[0].detectorId == second[0].detectorId == DETECTOR_ID
+    assert first[0].seeing == pytest.approx(1.9)
+    assert second[0].seeing == pytest.approx(2.0)
+
+    observations[second_instrument, second_visit_id] = ("g", "g_01", 2.1)
+    await enrichment.enrich_visit(
+        second_job.id, session=db_session, context=context
+    )
+    first = await detector_store.get_by_visit_id(INSTRUMENT, VISIT_ID)
+    second = await detector_store.get_by_visit_id(
+        second_instrument, second_visit_id
+    )
+    assert len(first) == len(second) == 1
+    assert first[0].seeing == pytest.approx(1.9)
+    assert second[0].seeing == pytest.approx(2.1)
 
 
 @pytest.mark.asyncio
@@ -220,6 +464,8 @@ async def test_run_enrichment_marks_failed_on_missing_obscore_dataset(
                 "labeled_butler_factory": object(),
                 "obscore_config": object(),
                 "obscore_dataset_type": "difference_image",
+                "visit_dataset_type": "visit_table",
+                "visit_detector_dataset_type": "visit_detector_table",
                 "butler_access_token": SecretStr("worker-token"),
             },
             created.id,
@@ -233,6 +479,88 @@ async def test_run_enrichment_marks_failed_on_missing_obscore_dataset(
     )
     assert seen.started_at is not None
     assert seen.completed_at is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detector_visit_id", "detector_instrument", "error_type"),
+    [
+        (VISIT_ID + 1, INSTRUMENT, VisitNotFoundInDatasetError),
+        (VISIT_ID, None, ButlerDatasetInstrumentError),
+        (VISIT_ID, SECOND_INSTRUMENT, ButlerDatasetInstrumentError),
+    ],
+)
+async def test_invalid_visit_dataset_fails_before_writes(
+    app: FastAPI,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    detector_visit_id: int,
+    detector_instrument: str | None,
+    error_type: type[ValueError],
+) -> None:
+    """Test table validation completes before any database upsert."""
+
+    class FakeDaxObsCoreAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def iter_visit_records(
+            self, registration: VisitRegistration
+        ) -> Iterator[ObsCoreUpsert]:
+            yield make_obscore_upsert(
+                obs_id=str(registration.datasets[0].id),
+                lsst_visit=registration.visit,
+            )
+
+    registration = make_enrichment_registration(VISIT_ID)
+    _, visit_dataset, detector_dataset = registration.datasets
+    butler = FakeButler(
+        {
+            visit_dataset.id: ("visit_table", make_visit_table()),
+            detector_dataset.id: (
+                "visit_detector_table",
+                make_visit_detector_table(
+                    rows=[{"visitId": detector_visit_id}]
+                ),
+            ),
+        },
+        instruments={detector_dataset.id: detector_instrument},
+    )
+    store = EnrichmentJobStore(db_session)
+    created = await store.add_or_get(registration)
+    await store.mark_queued(created.id)
+    monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+    with pytest.raises(error_type) as exc_info:
+        await enrichment.run_enrichment(
+            {
+                "logger": structlog.get_logger("test"),
+                "labeled_butler_factory": FakeButlerFactory(butler),
+                "obscore_config": object(),
+                "obscore_dataset_type": "preliminary_visit_image",
+                "visit_dataset_type": "visit_table",
+                "visit_detector_dataset_type": "visit_detector_table",
+                "butler_access_token": SecretStr("worker-token"),
+            },
+            created.id,
+        )
+
+    seen = await store.get(created.id)
+    assert seen.phase == EnrichmentJobPhase.ERROR
+    assert seen.error_code == error_type.__name__
+    assert seen.error_message == str(exc_info.value)
+    with pytest.raises(UnknownVisitRecordError):
+        await VisitStore(db_session).get_by_visit_id(INSTRUMENT, VISIT_ID)
+    assert (
+        await VisitDetectorStore(db_session).get_by_visit_id(
+            INSTRUMENT, VISIT_ID
+        )
+        == []
+    )
+    with pytest.raises(UnknownObsCoreRecordError):
+        await ObsCoreStore(db_session).get_by_obs_id(
+            str(registration.datasets[0].id)
+        )
 
 
 @pytest.mark.asyncio
@@ -257,15 +585,32 @@ async def test_run_enrichment_marks_failed_on_duplicate_obscore_batch(
             self, registration: VisitRegistration
         ) -> Iterator[ObsCoreUpsert]:
             dataset_id = str(registration.datasets[0].id)
-            yield make_obscore_upsert(obs_id=dataset_id)
-            yield make_obscore_upsert(obs_id=dataset_id)
+            yield make_obscore_upsert(
+                obs_id=dataset_id, lsst_visit=registration.visit
+            )
+            yield make_obscore_upsert(
+                obs_id=dataset_id, lsst_visit=registration.visit
+            )
+
+    class FakeButlerAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fetch_visit_records(
+            self, registration: VisitRegistration
+        ) -> ButlerVisitRecords:
+            return ButlerVisitRecords(
+                visit=make_visit_upsert(),
+                detectors=[make_visit_detector_upsert()],
+            )
 
     store = EnrichmentJobStore(db_session)
     created = await store.add_or_get(
-        make_visit_registration(visit=20260327654321)
+        make_enrichment_registration(visit=VISIT_ID)
     )
     await store.mark_queued(created.id)
     monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+    monkeypatch.setattr(enrichment, "ButlerAdapter", FakeButlerAdapter)
 
     with pytest.raises(DuplicateObsCoreBatchError, match="duplicate obs_id"):
         await enrichment.run_enrichment(
@@ -274,6 +619,8 @@ async def test_run_enrichment_marks_failed_on_duplicate_obscore_batch(
                 "labeled_butler_factory": object(),
                 "obscore_config": object(),
                 "obscore_dataset_type": "preliminary_visit_image",
+                "visit_dataset_type": "visit_table",
+                "visit_detector_dataset_type": "visit_detector_table",
                 "butler_access_token": SecretStr("worker-token"),
             },
             created.id,
@@ -327,6 +674,10 @@ async def test_worker_startup_initializes_obscore_context(
         "obscore_dataset_type",
         "preliminary_visit_image",
     )
+    monkeypatch.setattr(config, "visit_dataset_type", "custom_visit")
+    monkeypatch.setattr(
+        config, "visit_detector_dataset_type", "custom_visit_detector"
+    )
     monkeypatch.setattr(
         worker_main, "LabeledButlerFactory", FakeLabeledButlerFactory
     )
@@ -335,13 +686,29 @@ async def test_worker_startup_initializes_obscore_context(
     monkeypatch.setattr(
         db_session_dependency, "initialize", initialize_db_session
     )
+    # Keep startup from replacing the test's structlog capture processors.
+    monkeypatch.setattr(
+        worker_main, "configure_logging", lambda **kwargs: None
+    )
 
     ctx: dict[Any, Any] = {}
-    await worker_main.startup(ctx)
+    with capture_logs() as logs:
+        await worker_main.startup(ctx)
 
     assert ctx["labeled_butler_factory"].__class__ is FakeLabeledButlerFactory
     assert ctx["obscore_config"] == "exporter-config"
     assert ctx["obscore_dataset_type"] == "preliminary_visit_image"
+    assert ctx["visit_dataset_type"] == "custom_visit"
+    assert ctx["visit_detector_dataset_type"] == "custom_visit_detector"
+    resources_log = next(
+        log
+        for log in logs
+        if log["event"] == "Initialized Butler enrichment resources"
+    )
+    assert resources_log["visit_dataset_type"] == "custom_visit"
+    assert resources_log["visit_detector_dataset_type"] == (
+        "custom_visit_detector"
+    )
     assert ctx["butler_access_token"].get_secret_value() == "token"
     assert seen["repositories"] == {"prompt": "/repo/prompt"}
     assert seen["obscore_config_path"] == "/configs/prompt.yaml"
@@ -387,6 +754,8 @@ async def test_worker_shutdown_removes_obscore_context(
         "labeled_butler_factory": object(),
         "obscore_config": object(),
         "obscore_dataset_type": "preliminary_visit_image",
+        "visit_dataset_type": "custom_visit",
+        "visit_detector_dataset_type": "custom_visit_detector",
         "butler_access_token": SecretStr("token"),
     }
 
@@ -395,6 +764,8 @@ async def test_worker_shutdown_removes_obscore_context(
     assert "labeled_butler_factory" not in ctx
     assert "obscore_config" not in ctx
     assert "obscore_dataset_type" not in ctx
+    assert "visit_dataset_type" not in ctx
+    assert "visit_detector_dataset_type" not in ctx
     assert "butler_access_token" not in ctx
     assert seen["db_session_closed"] is True
 
