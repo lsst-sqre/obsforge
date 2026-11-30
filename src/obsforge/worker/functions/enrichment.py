@@ -62,15 +62,6 @@ class MissingWorkerContextError(RuntimeError):
 class ObsCoreVisitMismatchError(ValueError):
     """Raised when the exporter returns a record for a different visit."""
 
-    def __init__(
-        self, record: ObsCoreUpsert, *, instrument: str, visit: int
-    ) -> None:
-        super().__init__(
-            f"ObsCore record {record.obs_id} has instrument "
-            f"{record.instrument_name!r} and visit {record.lsst_visit}, "
-            f"expected instrument {instrument!r} and visit {visit}"
-        )
-
 
 def _required_context_value(
     context: Mapping[str, Any] | None, key: str
@@ -134,7 +125,10 @@ async def enrich_visit(
                 job.visit,
             ):
                 raise ObsCoreVisitMismatchError(
-                    record, instrument=job.instrument, visit=job.visit
+                    f"ObsCore record {record.obs_id} has instrument "
+                    f"{record.instrument_name!r} and visit "
+                    f"{record.lsst_visit}, expected instrument "
+                    f"{job.instrument!r} and visit {job.visit}"
                 )
         visit_records = butler_adapter.fetch_visit_records(registration)
         return obscore_records, visit_records

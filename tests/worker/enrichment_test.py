@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 import structlog
+from arq.jobs import deserialize_result, serialize_result
 from arq.worker import Retry
 from fastapi import FastAPI
 from pydantic import SecretStr, ValidationError
@@ -478,7 +479,7 @@ async def test_worker_rejects_obscore_for_wrong_visit(
     job = await jobs.add_or_get(make_enrichment_registration(VISIT_ID))
     monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
 
-    with pytest.raises(enrichment.ObsCoreVisitMismatchError):
+    with pytest.raises(enrichment.ObsCoreVisitMismatchError) as exc:
         await enrichment.run_enrichment(
             {
                 "labeled_butler_factory": object(),
@@ -492,6 +493,31 @@ async def test_worker_rejects_obscore_for_wrong_visit(
     failed = await jobs.get(job.id)
     assert failed.phase == EnrichmentJobPhase.ERROR
     assert failed.error_code == "ObsCoreVisitMismatchError"
+    message = (
+        f"ObsCore record {DATASET_ID} has instrument {instrument!r} and visit "
+        f"{visit}, expected instrument {INSTRUMENT!r} and visit {VISIT_ID}"
+    )
+    assert failed.error_message == message
+
+    payload = serialize_result(
+        function="run_enrichment",
+        args=(job.id,),
+        kwargs={},
+        job_try=1,
+        enqueue_time_ms=1000,
+        success=False,
+        result=exc.value,
+        start_ms=1001,
+        finished_ms=1002,
+        ref="test-job",
+        queue_name=config.arq_queue_name,
+        job_id="test-job",
+    )
+    assert payload is not None
+    decoded = deserialize_result(payload)
+    assert decoded.success is False
+    assert type(decoded.result) is enrichment.ObsCoreVisitMismatchError
+    assert str(decoded.result) == message
 
 
 @pytest.mark.asyncio

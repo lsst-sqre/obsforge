@@ -116,7 +116,10 @@ class EnrichmentJobService:
             return await self._store.get(job_id)
 
         job = await self._store.get_internal(job_id)
-        if not job.arq_job_id:
+        if not job.arq_job_id or job.phase in (
+            EnrichmentJobPhase.COMPLETED,
+            EnrichmentJobPhase.ERROR,
+        ):
             return self._public(job)
 
         status = await self._queue.status(job.arq_job_id)
@@ -130,11 +133,7 @@ class EnrichmentJobService:
             return self._public(
                 job.model_copy(update={"phase": EnrichmentJobPhase.EXECUTING})
             )
-        if status == "complete" and job.phase in (
-            EnrichmentJobPhase.PENDING,
-            EnrichmentJobPhase.QUEUED,
-            EnrichmentJobPhase.EXECUTING,
-        ):
+        if status == "complete":
             success = await self._queue.succeeded(job.arq_job_id)
             if success is False:
                 self._logger_for_job(job).debug(

@@ -1,6 +1,7 @@
 """Storage adapter for the arq enrichment queue."""
 
 import structlog
+from arq.jobs import DeserializationError
 from safir.arq import ArqQueue, JobNotFound, JobResultUnavailable
 from structlog.stdlib import BoundLogger
 
@@ -66,6 +67,11 @@ class EnrichmentQueueStore:
         except JobNotFound:
             logger.debug("Enrichment job not found in arq")
             return None
+        except DeserializationError as e:
+            logger.warning(
+                "Could not decode enrichment job arq metadata", error=str(e)
+            )
+            return None
         logger.debug(
             "Checked enrichment job arq status",
             arq_status=metadata.status.value,
@@ -85,6 +91,11 @@ class EnrichmentQueueStore:
             )
         except JobNotFound, JobResultUnavailable:
             logger.debug("Enrichment job result unavailable in arq")
+            return None
+        except DeserializationError as e:
+            logger.warning(
+                "Could not decode enrichment job arq result", error=str(e)
+            )
             return None
         logger.debug(
             "Checked enrichment job arq result", arq_success=result.success
