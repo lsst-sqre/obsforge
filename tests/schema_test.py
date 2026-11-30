@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_mock_engine,
+    insert,
     inspect,
     text,
 )
@@ -35,6 +36,7 @@ from obsforge.schema import (
     Visit,
     VisitDetector,
 )
+from tests.support.obscore import DATASET_ID, make_obscore_upsert
 
 
 @pytest.mark.asyncio
@@ -54,6 +56,22 @@ async def test_schema_migrations() -> None:
                 text("DROP SCHEMA IF EXISTS scheduler CASCADE")
             )
         subprocess.run(
+            [
+                "alembic",
+                "-c",
+                str(alembic_config_path),
+                "upgrade",
+                "8d4e5f607192",
+            ],
+            check=True,
+            cwd=alembic_config_path.parent,
+        )
+        async with engine.begin() as connection:
+            record = make_obscore_upsert(obs_id=str(DATASET_ID))
+            await connection.execute(
+                insert(ObsCore).values(record.model_dump())
+            )
+        subprocess.run(
             ["alembic", "-c", str(alembic_config_path), "upgrade", "head"],
             check=True,
             cwd=alembic_config_path.parent,
@@ -68,8 +86,22 @@ async def test_schema_migrations() -> None:
             ivoa_tables = await connection.run_sync(
                 lambda conn: inspect(conn).get_table_names(schema="ivoa")
             )
+            obscore_indexes = await connection.run_sync(
+                lambda conn: inspect(conn).get_indexes(
+                    "obscore", schema="ivoa"
+                )
+            )
+            existing_obs_id = await connection.scalar(
+                text("SELECT obs_id FROM ivoa.obscore")
+            )
         assert "obscore" in ivoa_tables
         assert "ObsCore" not in ivoa_tables
+        assert existing_obs_id == str(DATASET_ID)
+        assert any(
+            index["name"] == "obscore_by_instrument_visit"
+            and index["column_names"] == ["instrument_name", "lsst_visit"]
+            for index in obscore_indexes
+        )
 
         async with engine.connect() as connection:
             visit_key = await connection.run_sync(
