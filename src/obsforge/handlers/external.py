@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from safir.arq import ArqQueue
 from safir.dependencies.arq import arq_dependency
 from safir.dependencies.db_session import db_session_dependency
@@ -96,7 +96,11 @@ async def get_job(
 @external_router.delete(
     "/jobs/{job_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Abort an enrichment job",
+    summary="Abort or purge an enrichment job",
+    responses={
+        404: {"description": "Job not found or cancellation unavailable"},
+        409: {"description": "The job is still active and cannot be purged"},
+    },
 )
 async def delete_job(
     *,
@@ -104,10 +108,17 @@ async def delete_job(
     arq_queue: Annotated[ArqQueue, Depends(arq_dependency)],
     session: Annotated[AsyncSession, Depends(db_session_dependency)],
     logger: Annotated[BoundLogger, Depends(logger_dependency)],
+    purge: Annotated[
+        bool,
+        Query(description="Permanently delete a terminal job and its outputs"),
+    ] = False,
 ) -> None:
     store = EnrichmentJobStore(session)
     queue = EnrichmentQueueStore(arq_queue, logger)
     service = EnrichmentJobService(store, queue, logger=logger)
+    if purge:
+        await service.purge(job_id)
+        return
     aborted = await service.abort(job_id)
     if not aborted:
         raise HTTPException(status_code=404, detail="Queued job not found")

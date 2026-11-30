@@ -150,6 +150,23 @@ The abort command must run while the queued arq job still exists, otherwise it r
 {"detail":"Queued job not found"}
 ```
 
+Use the purge flag to permanently delete a job in PostgreSQL phase
+`COMPLETED` or `ERROR` and all of its visit's enrichment metadata.
+
+```sh
+curl -i -sS -X DELETE "$BASE/jobs/$JOB_ID?purge=true"
+```
+
+A purge removes the job and the matching `(instrument, visit)` rows in
+`ivoa.obscore`, `visit`, and `visitdetector` in one transaction. It returns
+`204 No Content` on success, `409 Conflict` for an active job, and
+`404 Not Found` for an unknown or previously purged job. A terminal phase
+overlaid by arq in the GET response can still correspond to an active job
+in PostgreSQL. To enrich a purged visit again, register it to get a new job ID.
+
+When deploying this feature, apply the Alembic migration and finish rolling
+out the updated workers before exposing the purge API.
+
 ## Quix streams integration
 
 ObsForge can run Quix Streams pipelines defined as YAML files in

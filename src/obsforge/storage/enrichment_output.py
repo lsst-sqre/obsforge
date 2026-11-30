@@ -3,9 +3,11 @@
 from collections.abc import Sequence
 
 from safir.database import retry_async_transaction
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from obsforge.models import ObsCoreUpsert, VisitDetectorUpsert, VisitUpsert
+from obsforge.schema import ObsCore, Visit, VisitDetector
 
 from .obscore import ObsCoreStore
 from .visit import VisitDetectorStore, VisitStore
@@ -14,7 +16,7 @@ __all__ = ["EnrichmentOutputStore"]
 
 
 class EnrichmentOutputStore:
-    """Write all outputs of a visit enrichment as one transaction."""
+    """Write or delete the outputs of a visit enrichment."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -43,3 +45,25 @@ class EnrichmentOutputStore:
         await self._visits.upsert_in_transaction(visit)
         await self._detectors.upsert_many_in_transaction(detectors)
         await self._obscore.upsert_many_in_transaction(obscore)
+
+    async def delete_in_transaction(
+        self, *, instrument: str, visit_id: int
+    ) -> None:
+        """Delete all outputs for an instrument and visit ID."""
+        await self._session.execute(
+            delete(VisitDetector).where(
+                VisitDetector.instrument == instrument,
+                VisitDetector.visitId == visit_id,
+            )
+        )
+        await self._session.execute(
+            delete(Visit).where(
+                Visit.instrument == instrument, Visit.visitId == visit_id
+            )
+        )
+        await self._session.execute(
+            delete(ObsCore).where(
+                ObsCore.instrument_name == instrument,
+                ObsCore.lsst_visit == visit_id,
+            )
+        )

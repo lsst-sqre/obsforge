@@ -23,11 +23,20 @@ from obsforge.adapters import (
 )
 from obsforge.config import config
 from obsforge.exceptions import (
+    UnknownEnrichmentJobError,
     UnknownObsCoreRecordError,
     UnknownVisitRecordError,
 )
-from obsforge.models import ObsCoreUpsert, SerializedObsCore, VisitRegistration
+from obsforge.models import (
+    ObsCoreUpsert,
+    SerializedEnrichmentJob,
+    SerializedObsCore,
+    VisitDetectorUpsert,
+    VisitRegistration,
+    VisitUpsert,
+)
 from obsforge.schema import EnrichmentJobPhase
+from obsforge.services import EnrichmentJobService
 from obsforge.storage import (
     DuplicateObsCoreBatchError,
     EnrichmentJobStore,
@@ -362,6 +371,85 @@ async def test_run_enrichment_preserves_shared_detector_history(
     assert len(first) == len(second) == 1
     assert first[0].seeing == pytest.approx(1.9)
     assert second[0].seeing == pytest.approx(2.1)
+
+
+@pytest.mark.asyncio
+async def test_worker_cannot_publish_after_purge(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registration = make_enrichment_registration(VISIT_ID)
+    jobs = EnrichmentJobStore(db_session)
+    job = await jobs.add_or_get(registration)
+    obs_id = str(registration.datasets[0].id)
+    finish = EnrichmentJobStore.complete_with_outputs
+
+    async def purge_before_publish(
+        store: EnrichmentJobStore,
+        job_id: int,
+        visit: VisitUpsert,
+        detectors: Sequence[VisitDetectorUpsert],
+        obscore: Sequence[ObsCoreUpsert],
+    ) -> SerializedEnrichmentJob | None:
+        assert (await jobs.get(job_id)).phase == EnrichmentJobPhase.EXECUTING
+        await jobs.mark_failed(
+            job_id, error_code="JobAborted", error_message=""
+        )
+        await EnrichmentJobService(jobs).purge(job_id)
+        replacement = await jobs.add_or_get(registration)
+        assert replacement.id != job_id
+        return await finish(store, job_id, visit, detectors, obscore)
+
+    class FakeDaxObsCoreAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def iter_visit_records(
+            self, registration: VisitRegistration
+        ) -> Iterator[ObsCoreUpsert]:
+            yield make_obscore_upsert(
+                obs_id=obs_id, lsst_visit=registration.visit
+            )
+
+    _, visit_dataset, detector_dataset = registration.datasets
+    butler = FakeButler(
+        {
+            visit_dataset.id: ("visit_table", make_visit_table()),
+            detector_dataset.id: (
+                "visit_detector_table",
+                make_visit_detector_table(),
+            ),
+        }
+    )
+    monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+    monkeypatch.setattr(
+        EnrichmentJobStore, "complete_with_outputs", purge_before_publish
+    )
+
+    await enrichment.run_enrichment(
+        {
+            "labeled_butler_factory": FakeButlerFactory(butler),
+            "obscore_config": object(),
+            "obscore_dataset_type": "preliminary_visit_image",
+            "butler_access_token": SecretStr("worker-token"),
+        },
+        job.id,
+    )
+    await enrichment.run_enrichment({}, job.id)
+
+    with pytest.raises(UnknownEnrichmentJobError):
+        await jobs.get(job.id)
+    replacement = await jobs.get_by_instrument_visit(INSTRUMENT, VISIT_ID)
+    assert replacement.phase == EnrichmentJobPhase.PENDING
+    with pytest.raises(UnknownVisitRecordError):
+        await VisitStore(db_session).get_by_visit_id(INSTRUMENT, VISIT_ID)
+    assert (
+        await VisitDetectorStore(db_session).get_by_visit_id(
+            INSTRUMENT, VISIT_ID
+        )
+        == []
+    )
+    with pytest.raises(UnknownObsCoreRecordError):
+        await ObsCoreStore(db_session).get_by_obs_id(obs_id)
 
 
 @pytest.mark.asyncio
