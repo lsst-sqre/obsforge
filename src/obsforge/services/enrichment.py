@@ -1,5 +1,6 @@
 """Business logic for visit enrichment jobs."""
 
+from collections.abc import Sequence
 from typing import Protocol
 
 import structlog
@@ -40,6 +41,10 @@ class EnrichmentJobStoreProtocol(Protocol):
     async def get(self, job_id: int) -> SerializedEnrichmentJob: ...
 
     async def get_internal(self, job_id: int) -> StoredEnrichmentJob: ...
+
+    async def purge(
+        self, job_id: int, *, allowed_phases: Sequence[EnrichmentJobPhase]
+    ) -> SerializedEnrichmentJob: ...
 
     async def mark_queued(self, job_id: int) -> SerializedEnrichmentJob: ...
 
@@ -111,7 +116,10 @@ class EnrichmentJobService:
             return await self._store.get(job_id)
 
         job = await self._store.get_internal(job_id)
-        if not job.arq_job_id:
+        if not job.arq_job_id or job.phase in (
+            EnrichmentJobPhase.COMPLETED,
+            EnrichmentJobPhase.ERROR,
+        ):
             return self._public(job)
 
         status = await self._queue.status(job.arq_job_id)
@@ -125,11 +133,7 @@ class EnrichmentJobService:
             return self._public(
                 job.model_copy(update={"phase": EnrichmentJobPhase.EXECUTING})
             )
-        if status == "complete" and job.phase in (
-            EnrichmentJobPhase.PENDING,
-            EnrichmentJobPhase.QUEUED,
-            EnrichmentJobPhase.EXECUTING,
-        ):
+        if status == "complete":
             success = await self._queue.succeeded(job.arq_job_id)
             if success is False:
                 self._logger_for_job(job).debug(
@@ -162,6 +166,17 @@ class EnrichmentJobService:
                     )
                 )
         return self._public(job)
+
+    async def purge(self, job_id: int) -> None:
+        """Permanently delete a terminal job and its visit outputs."""
+        job = await self._store.purge(
+            job_id,
+            allowed_phases=(
+                EnrichmentJobPhase.COMPLETED,
+                EnrichmentJobPhase.ERROR,
+            ),
+        )
+        self._logger_for_job(job).info("Purged enrichment job and outputs")
 
     async def abort(self, job_id: int) -> bool:
         """Abort an enqueued enrichment job."""

@@ -1,6 +1,6 @@
 """SQLAlchemy schema for the ObsCore table."""
 
-from sqlalchemy import DDL, BigInteger, Float, Integer, event
+from sqlalchemy import DDL, BigInteger, Float, Index, Integer, event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import SchemaBase
@@ -25,7 +25,10 @@ class ObsCore(SchemaBase):
     """ObsCore observation metadata enriched by ObsForge."""
 
     __tablename__ = "obscore"
-    __table_args__ = ({"schema": _IVOA_SCHEMA},)
+    __table_args__ = (
+        Index("obscore_by_instrument_visit", "instrument_name", "lsst_visit"),
+        {"schema": _IVOA_SCHEMA},
+    )
 
     dataproduct_type: Mapped[str] = mapped_column(
         nullable=False,

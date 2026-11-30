@@ -1,5 +1,6 @@
 """Tests for enrichment job business logic."""
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -103,6 +104,14 @@ class FakeEnrichmentJobStore:
         return StoredEnrichmentJob.model_validate(
             self.job.model_dump() | {"arq_job_id": self.arq_job_id}
         )
+
+    async def purge(
+        self, job_id: int, *, allowed_phases: Sequence[EnrichmentJobPhase]
+    ) -> SerializedEnrichmentJob:
+        self.calls.append("purge")
+        assert job_id == self.job.id
+        assert self.job.phase in allowed_phases
+        return self.job
 
     async def mark_queued(self, job_id: int) -> SerializedEnrichmentJob:
         self.calls.append("mark_queued")
@@ -386,6 +395,16 @@ async def test_get_debug_logs_complete_queue_overlay(
             "overlay_phase": overlay_phase,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_purge_uses_only_job_storage() -> None:
+    store = FakeEnrichmentJobStore(make_job(EnrichmentJobPhase.COMPLETED))
+    service = EnrichmentJobService(store)
+
+    await service.purge(1)
+
+    assert store.calls == ["purge"]
 
 
 @pytest.mark.asyncio
