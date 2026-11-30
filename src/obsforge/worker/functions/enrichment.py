@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any, cast
 
 import structlog
@@ -18,13 +19,22 @@ from obsforge.adapters import (
     DaxObsCoreAdapter,
 )
 from obsforge.config import config
-from obsforge.models import ObsCoreUpsert, VisitRegistration
+from obsforge.exceptions import (
+    InvalidEnrichmentJobTransitionError,
+    UnknownEnrichmentJobError,
+)
+from obsforge.models import (
+    ObsCoreUpsert,
+    SerializedEnrichmentJob,
+    VisitRegistration,
+)
 from obsforge.services import EnrichmentJobService
-from obsforge.storage import EnrichmentJobStore, EnrichmentOutputStore
+from obsforge.storage import EnrichmentJobStore
 
 __all__ = [
     "EnrichmentRetriesExhaustedError",
     "MissingWorkerContextError",
+    "ObsCoreVisitMismatchError",
     "enrich_visit",
     "run_enrichment",
 ]
@@ -49,6 +59,19 @@ class MissingWorkerContextError(RuntimeError):
         super().__init__(msg)
 
 
+class ObsCoreVisitMismatchError(ValueError):
+    """Raised when the exporter returns a record for a different visit."""
+
+    def __init__(
+        self, record: ObsCoreUpsert, *, instrument: str, visit: int
+    ) -> None:
+        super().__init__(
+            f"ObsCore record {record.obs_id} has instrument "
+            f"{record.instrument_name!r} and visit {record.lsst_visit}, "
+            f"expected instrument {instrument!r} and visit {visit}"
+        )
+
+
 def _required_context_value(
     context: Mapping[str, Any] | None, key: str
 ) -> Any:
@@ -65,13 +88,14 @@ async def enrich_visit(
     *,
     session: AsyncSession,
     context: Mapping[str, Any] | None = None,
-) -> None:
+) -> SerializedEnrichmentJob | None:
     """Run the actual visit enrichment workflow.
 
     Retrieve ObsCore, Visit, and VisitDetector records for the registered
-    visit and upsert them into ObsDB.
+    visit. Upsert the outputs and complete the job in one transaction.
     """
-    job = await EnrichmentJobStore(session).get(job_id)
+    store = EnrichmentJobStore(session)
+    job = await store.get(job_id)
     registration = VisitRegistration.model_validate(job.registration_payload)
     butler_access_token = cast(
         "SecretStr", _required_context_value(context, "butler_access_token")
@@ -104,13 +128,21 @@ async def enrich_visit(
         obscore_records = list(
             obscore_adapter.iter_visit_records(registration)
         )
+        for record in obscore_records:
+            if (record.instrument_name, record.lsst_visit) != (
+                job.instrument,
+                job.visit,
+            ):
+                raise ObsCoreVisitMismatchError(
+                    record, instrument=job.instrument, visit=job.visit
+                )
         visit_records = butler_adapter.fetch_visit_records(registration)
         return obscore_records, visit_records
 
     records, visit_records = await asyncio.to_thread(fetch_records)
 
-    await EnrichmentOutputStore(session).write(
-        visit_records.visit, visit_records.detectors, records
+    return await store.complete_with_outputs(
+        job_id, visit_records.visit, visit_records.detectors, records
     )
 
 
@@ -127,29 +159,44 @@ async def run_enrichment(ctx: dict[Any, Any], job_id: int) -> None:
     session = await anext(session_generator)
     service = EnrichmentJobService(EnrichmentJobStore(session), logger=logger)
     try:
-        await service.mark_executing(job_id)
-        await enrich_visit(job_id, session=session, context=ctx)
-        await service.mark_completed(job_id)
+        try:
+            await service.mark_executing(job_id)
+        except InvalidEnrichmentJobTransitionError as e:
+            logger.debug("Skipping terminal enrichment job", phase=e.current)
+            return
+        completed = await enrich_visit(job_id, session=session, context=ctx)
+        if completed is not None:
+            logger.info(
+                "Completed enrichment job",
+                visit=completed.visit,
+                instrument=completed.instrument,
+                day_obs=completed.day_obs,
+                phase=completed.phase.value,
+            )
+    except UnknownEnrichmentJobError:
+        logger.debug("Skipping missing enrichment job")
     except Retry as e:
         if job_try < config.enrichment_max_tries:
             logger.debug("Retrying enrichment job")
             raise
         logger.warning("Enrichment retries exhausted")
-        await service.mark_failed(
-            job_id,
-            error_code="RetriesExhausted",
-            error_message=(
-                "Enrichment job exhausted "
-                f"{config.enrichment_max_tries} arq attempts"
-            ),
-        )
+        with suppress(UnknownEnrichmentJobError):
+            await service.mark_failed(
+                job_id,
+                error_code="RetriesExhausted",
+                error_message=(
+                    "Enrichment job exhausted "
+                    f"{config.enrichment_max_tries} arq attempts"
+                ),
+            )
         raise EnrichmentRetriesExhaustedError from e
     except asyncio.CancelledError:
-        await service.mark_failed(
-            job_id,
-            error_code="JobAborted",
-            error_message="Enrichment job aborted",
-        )
+        with suppress(UnknownEnrichmentJobError):
+            await service.mark_failed(
+                job_id,
+                error_code="JobAborted",
+                error_message="Enrichment job aborted",
+            )
         raise
     except Exception as e:
         logger.exception(
@@ -157,11 +204,12 @@ async def run_enrichment(ctx: dict[Any, Any], job_id: int) -> None:
             error_code=type(e).__name__,
             error_message=str(e),
         )
-        await service.mark_failed(
-            job_id,
-            error_code=type(e).__name__,
-            error_message=str(e),
-        )
+        with suppress(UnknownEnrichmentJobError):
+            await service.mark_failed(
+                job_id,
+                error_code=type(e).__name__,
+                error_message=str(e),
+            )
         raise
     finally:
         await session_generator.aclose()

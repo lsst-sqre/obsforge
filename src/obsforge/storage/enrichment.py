@@ -19,12 +19,17 @@ from obsforge.exceptions import (
     UnknownEnrichmentJobVisitError,
 )
 from obsforge.models import (
+    ObsCoreUpsert,
     SerializedEnrichmentJob,
     StoredEnrichmentJob,
+    VisitDetectorUpsert,
     VisitRegistration,
+    VisitUpsert,
 )
 from obsforge.schema import EnrichmentJob as SQLEnrichmentJob
 from obsforge.schema import EnrichmentJobPhase
+
+from .enrichment_output import EnrichmentOutputStore
 
 __all__ = ["EnrichmentJobStore"]
 
@@ -176,21 +181,43 @@ class EnrichmentJobStore:
     async def mark_completed(self, job_id: int) -> SerializedEnrichmentJob:
         """Mark a job as completed."""
         async with self._session.begin():
-            now = self._now_for_db()
-            return await self._transition(
-                job_id,
-                requested=EnrichmentJobPhase.COMPLETED,
-                allowed_current=(EnrichmentJobPhase.EXECUTING,),
-                idempotent_current=(EnrichmentJobPhase.COMPLETED,),
-                values={
-                    "phase": EnrichmentJobPhase.COMPLETED,
-                    "started_at": func.coalesce(
-                        SQLEnrichmentJob.started_at, now
-                    ),
-                    "completed_at": now,
-                    "updated_at": now,
-                },
+            return await self._mark_completed_in_transaction(job_id)
+
+    @retry_async_transaction
+    async def complete_with_outputs(
+        self,
+        job_id: int,
+        visit: VisitUpsert,
+        detectors: Sequence[VisitDetectorUpsert],
+        obscore: Sequence[ObsCoreUpsert],
+    ) -> SerializedEnrichmentJob | None:
+        """Publish outputs and complete a still-executing job atomically."""
+        async with self._session.begin():
+            job = await self._get_by_id(job_id, for_update=True)
+            if job.phase != EnrichmentJobPhase.EXECUTING:
+                return None
+
+            await EnrichmentOutputStore(self._session).write_in_transaction(
+                visit, detectors, obscore
             )
+            return await self._mark_completed_in_transaction(job_id)
+
+    async def _mark_completed_in_transaction(
+        self, job_id: int
+    ) -> SerializedEnrichmentJob:
+        now = self._now_for_db()
+        return await self._transition(
+            job_id,
+            requested=EnrichmentJobPhase.COMPLETED,
+            allowed_current=(EnrichmentJobPhase.EXECUTING,),
+            idempotent_current=(EnrichmentJobPhase.COMPLETED,),
+            values={
+                "phase": EnrichmentJobPhase.COMPLETED,
+                "started_at": func.coalesce(SQLEnrichmentJob.started_at, now),
+                "completed_at": now,
+                "updated_at": now,
+            },
+        )
 
     @retry_async_transaction
     async def mark_failed(
@@ -220,8 +247,12 @@ class EnrichmentJobStore:
                 },
             )
 
-    async def _get_by_id(self, job_id: int) -> SQLEnrichmentJob:
+    async def _get_by_id(
+        self, job_id: int, *, for_update: bool = False
+    ) -> SQLEnrichmentJob:
         stmt = select(SQLEnrichmentJob).where(SQLEnrichmentJob.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update()
         job = (await self._session.execute(stmt)).scalar_one_or_none()
         if not job:
             raise UnknownEnrichmentJobError(job_id)
