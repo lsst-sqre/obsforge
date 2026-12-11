@@ -36,6 +36,8 @@ from obsforge.schema import (
     Visit,
     VisitDetector,
 )
+from tests.support.obscore import make_obscore_upsert
+from tests.support.visit import INSTRUMENT, VISIT_ID
 
 
 @pytest.mark.asyncio
@@ -45,6 +47,15 @@ async def test_schema_migrations() -> None:
     engine = create_database_engine(
         config.database_url, config.database_password
     )
+    legacy = make_obscore_upsert(lsst_visit=VISIT_ID)
+
+    def alembic(*arguments: str) -> None:
+        subprocess.run(
+            ["alembic", "-c", str(alembic_config_path), *arguments],
+            check=True,
+            cwd=alembic_config_path.parent,
+        )
+
     try:
         await drop_database(engine, SchemaBase.metadata)
         async with engine.begin() as connection:
@@ -54,16 +65,21 @@ async def test_schema_migrations() -> None:
             await connection.execute(
                 text("DROP SCHEMA IF EXISTS scheduler CASCADE")
             )
-        subprocess.run(
-            ["alembic", "-c", str(alembic_config_path), "upgrade", "head"],
-            check=True,
-            cwd=alembic_config_path.parent,
-        )
-        subprocess.run(
-            ["alembic", "-c", str(alembic_config_path), "check"],
-            check=True,
-            cwd=alembic_config_path.parent,
-        )
+        alembic("upgrade", "8d4e5f607192")
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO visit (instrument, visitid, visit)"
+                    " VALUES (:instrument, :visitid, :visitid)"
+                ),
+                {"instrument": INSTRUMENT, "visitid": VISIT_ID},
+            )
+            await connection.execute(
+                cast("Table", ObsCore.__table__).insert(),
+                legacy.model_dump(exclude={"instrument", "visitid"}),
+            )
+        alembic("upgrade", "head")
+        alembic("check")
 
         async with engine.connect() as connection:
             ivoa_tables = await connection.run_sync(
@@ -85,6 +101,20 @@ async def test_schema_migrations() -> None:
             foreign_keys = await connection.run_sync(
                 lambda conn: inspect(conn).get_foreign_keys("visitdetector")
             )
+            obscore_keys = await connection.run_sync(
+                lambda conn: inspect(conn).get_foreign_keys(
+                    "obscore", schema="ivoa"
+                )
+            )
+            obscore_indexes = await connection.run_sync(
+                lambda conn: inspect(conn).get_indexes(
+                    "obscore", schema="ivoa"
+                )
+            )
+            linked = await connection.execute(
+                text("SELECT obs_id, instrument, visitid FROM ivoa.obscore")
+            )
+            assert linked.one() == (legacy.obs_id, None, None)
         assert visit_key["constrained_columns"] == ["instrument", "visitid"]
         assert detector_key["constrained_columns"] == [
             "instrument",
@@ -101,6 +131,40 @@ async def test_schema_migrations() -> None:
         ]
         assert foreign_keys[0]["referred_table"] == "visit"
         assert foreign_keys[0]["referred_columns"] == ["instrument", "visitid"]
+
+        assert len(obscore_keys) == 1
+        assert obscore_keys[0]["name"] == "obscore_visit_fkey"
+        assert obscore_keys[0]["constrained_columns"] == [
+            "instrument",
+            "visitid",
+        ]
+        assert obscore_keys[0]["referred_table"] == "visit"
+        assert obscore_keys[0]["referred_columns"] == ["instrument", "visitid"]
+        assert obscore_keys[0]["options"]["match"] == "FULL"
+        assert any(
+            index["name"] == "obscore_instrument_visitid_idx"
+            and index["column_names"] == ["instrument", "visitid"]
+            and not index["unique"]
+            for index in obscore_indexes
+        )
+
+        alembic("downgrade", "8d4e5f607192")
+        async with engine.connect() as connection:
+            names = await connection.run_sync(
+                lambda conn: {
+                    column["name"]
+                    for column in inspect(conn).get_columns(
+                        "obscore", schema="ivoa"
+                    )
+                }
+            )
+            assert {"instrument", "visitid"}.isdisjoint(names)
+            saved = await connection.execute(
+                text("SELECT obs_id FROM ivoa.obscore")
+            )
+            assert saved.scalar_one() == legacy.obs_id
+        alembic("upgrade", "head")
+        alembic("check")
     finally:
         await engine.dispose()
 
@@ -229,12 +293,16 @@ def test_obscore_columns() -> None:
         "lsst_band",
         "lsst_patch",
         "lsst_tract",
+        "instrument",
+        "visitid",
     }
     assert columns["obs_id"].primary_key is True
     assert columns["obs_id"].nullable is False
     assert isinstance(columns["access_url"].type, Text)
     assert isinstance(columns["calib_level"].type, Integer)
     assert isinstance(columns["lsst_visit"].type, BigInteger)
+    assert isinstance(columns["instrument"].type, Text)
+    assert isinstance(columns["visitid"].type, BigInteger)
     assert isinstance(columns["s_ra"].type, Float)
 
 
@@ -253,6 +321,8 @@ def test_obscore_nullable_columns() -> None:
         "pol_xel",
         "lsst_patch",
         "lsst_tract",
+        "instrument",
+        "visitid",
     }
 
     for column_name, column in columns.items():

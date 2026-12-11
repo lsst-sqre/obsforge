@@ -118,13 +118,14 @@ curl -sS "$BASE/jobs/$JOB_ID" | jq .
 
 The `datasets` entries are persisted in the job's `registration_payload`.
 During enrichment, the worker selects entries whose `dataset_type` matches
-`OBSFORGE_OBSCORE_DATASET_TYPE`, uses their UUIDs to constrain
-`lsst.dax.obscore`, and upserts the returned ObsCore records into ObsDB.
-The same registration must contain exactly one UUID for each of the configured
-Visit and VisitDetector dataset types. The example uses `visit_table` and
-`visit_detector_table`. If you override any dataset type, use the configured
-name in the corresponding `dataset_type` entry. Queued jobs use the worker's
-settings when they run, so their saved payloads must also match those names.
+`OBSFORGE_OBSCORE_DATASET_TYPE` and uses their UUIDs and the registered
+instrument and visit to constrain `lsst.dax.obscore`. The worker upserts the
+returned ObsCore records into ObsDB. The same registration must contain
+exactly one UUID for each of the configured Visit and VisitDetector dataset
+types. The example uses `visit_table` and `visit_detector_table`. If you
+override any dataset type, use the configured name in the corresponding
+`dataset_type` entry. Queued jobs use the worker's settings when they run,
+so their saved payloads must also match those names.
 
 The worker loads those Astropy tables by UUID, selects rows matching the
 registered `visit`, and upserts the Visit and VisitDetector records.
@@ -138,6 +139,16 @@ SELECT v.visitid, vd.detectorid
 FROM visit AS v
 JOIN visitdetector AS vd
     ON vd.instrument = v.instrument AND vd.visitid = v.visitid;
+```
+
+The worker links each exported ObsCore row to the verified Visit. The new
+columns are null for existing ObsCore rows until enrichment writes them. Apply
+the ObsCore Visit link migration before deploying the updated worker.
+
+```sql
+SELECT o.obs_id, v.visitid, v.skyrotation
+FROM ivoa.obscore AS o
+JOIN visit AS v USING (instrument, visitid);
 ```
 
 Registering the same `instrument` and `visit` pair again is idempotent:
