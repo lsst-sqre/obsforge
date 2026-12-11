@@ -106,7 +106,7 @@ def make_adapter(
     )
 
 
-def test_iter_visit_records_constrains_exporter_by_matching_dataset_ids(
+def test_iter_visit_records_constrains_exporter_by_dataset_ids_and_visit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     FakeObscoreExporter.rows = [make_obscore_row()]
@@ -154,8 +154,15 @@ def test_iter_visit_records_constrains_exporter_by_matching_dataset_ids(
     where_bind = config.copy.dataset_type_constraints[
         "preliminary_visit_image"
     ][0]
-    assert where_bind.where == "dataset_id IN (:dataset_ids)"
-    assert where_bind.bind == {"dataset_ids": [DATASET_ID, SECOND_DATASET_ID]}
+    assert where_bind.where == (
+        "dataset_id IN (:dataset_ids) "
+        "AND instrument = :registered_instrument AND visit = :registered_visit"
+    )
+    assert where_bind.bind == {
+        "dataset_ids": [DATASET_ID, SECOND_DATASET_ID],
+        "registered_instrument": registration.instrument,
+        "registered_visit": registration.visit,
+    }
     exporter = FakeObscoreExporter.instances[0]
     assert exporter.butler == "butler"
     assert exporter.config is config.copy

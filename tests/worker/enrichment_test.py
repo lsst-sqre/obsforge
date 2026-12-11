@@ -10,6 +10,7 @@ from arq.worker import Retry
 from fastapi import FastAPI
 from pydantic import SecretStr, ValidationError
 from safir.dependencies.db_session import db_session_dependency
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
@@ -307,6 +308,13 @@ async def test_enrich_visit_preserves_shared_detector_history(
         "butler_access_token": SecretStr("worker-token"),
     }
 
+    obscore_store = ObsCoreStore(db_session)
+    first_obs_id = f"obscore-{INSTRUMENT}-{VISIT_ID}"
+    existing = await obscore_store.upsert(
+        make_obscore_upsert(obs_id=first_obs_id, lsst_visit=VISIT_ID)
+    )
+    assert (existing.instrument, existing.visitid) == (None, None)
+
     await enrichment.enrich_visit(
         first_job.id, session=db_session, context=context
     )
@@ -318,10 +326,26 @@ async def test_enrich_visit_preserves_shared_detector_history(
         first_job.id, session=db_session, context=context
     )
 
-    obscore = await ObsCoreStore(db_session).get_by_obs_id(
-        f"obscore-{INSTRUMENT}-{VISIT_ID}"
-    )
+    obscore = await obscore_store.get_by_obs_id(first_obs_id)
+    assert (obscore.instrument, obscore.visitid) == (INSTRUMENT, VISIT_ID)
     assert obscore.lsst_band == "i"
+    async with db_session.begin():
+        joined = await db_session.execute(
+            text(
+                "SELECT o.obs_id, v.instrument, v.visitid, v.band "
+                "FROM ivoa.obscore AS o "
+                "JOIN visit AS v USING (instrument, visitid)"
+            )
+        )
+        assert set(joined) == {
+            (first_obs_id, INSTRUMENT, VISIT_ID, "i"),
+            (
+                f"obscore-{second_instrument}-{second_visit_id}",
+                second_instrument,
+                second_visit_id,
+                "r",
+            ),
+        }
     visit_store = VisitStore(db_session)
     first_visit = await visit_store.get_by_visit_id(INSTRUMENT, VISIT_ID)
     second_visit = await visit_store.get_by_visit_id(

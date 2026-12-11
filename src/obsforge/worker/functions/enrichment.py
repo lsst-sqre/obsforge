@@ -118,13 +118,20 @@ async def enrich_visit(
         return obscore_records, visit_records
 
     records, visit_records = await asyncio.to_thread(fetch_records)
+    visit = visit_records.visit
+    linked_records = [
+        record.model_copy(
+            update={"instrument": visit.instrument, "visitid": visit.visitId}
+        )
+        for record in records
+    ]
 
     visit_service = VisitService(VisitStore(session))
-    await visit_service.upsert(visit_records.visit)
+    await visit_service.upsert(visit)
     detector_service = VisitDetectorService(VisitDetectorStore(session))
     await detector_service.upsert_many(visit_records.detectors)
     obscore_service = ObsCoreService(ObsCoreStore(session))
-    await obscore_service.upsert_many(records)
+    await obscore_service.upsert_many(linked_records)
 
 
 async def run_enrichment(ctx: dict[Any, Any], job_id: int) -> None:

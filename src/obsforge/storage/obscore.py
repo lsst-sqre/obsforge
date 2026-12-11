@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from safir.database import retry_async_transaction
-from sqlalchemy import select
+from sqlalchemy import and_, case, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -80,10 +80,25 @@ class ObsCoreStore:
 
     def _upsert_statement(self, values: list[dict[str, object]]) -> Any:
         insert_stmt = insert(SQLObsCore).values(values)
+        excluded = insert_stmt.excluded
+        # An omitted link leaves the existing pair intact. A partial link
+        # reaches the database as supplied so MATCH FULL can reject it.
+        link_omitted = and_(
+            excluded.instrument.is_(None), excluded.visitid.is_(None)
+        )
         update_values = {
-            key: getattr(insert_stmt.excluded, key)
-            for key in values[0]
-            if key != "obs_id"
+            **{
+                key: excluded[key]
+                for key in values[0]
+                if key not in {"obs_id", "instrument", "visitid"}
+            },
+            "instrument": case(
+                (link_omitted, SQLObsCore.instrument),
+                else_=excluded.instrument,
+            ),
+            "visitid": case(
+                (link_omitted, SQLObsCore.visitid), else_=excluded.visitid
+            ),
         }
         return insert_stmt.on_conflict_do_update(
             index_elements=[SQLObsCore.obs_id],

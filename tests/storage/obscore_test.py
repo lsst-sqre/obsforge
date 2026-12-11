@@ -6,7 +6,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from obsforge.exceptions import UnknownObsCoreRecordError
 from obsforge.models import ObsCoreUpsert
-from obsforge.storage import DuplicateObsCoreBatchError, ObsCoreStore
+from obsforge.storage import (
+    DuplicateObsCoreBatchError,
+    ObsCoreStore,
+    VisitStore,
+)
+from tests.support.visit import (
+    INSTRUMENT,
+    SECOND_INSTRUMENT,
+    VISIT_ID,
+    make_visit_upsert,
+)
 
 
 def make_obscore(
@@ -119,6 +129,66 @@ async def test_upsert_many_inserts_obscore_records(
     assert [record.model_dump() for record in created] == [
         record.model_dump() for record in records
     ]
+
+
+@pytest.mark.asyncio
+async def test_upsert_preserves_or_replaces_visit_link(
+    db_session: AsyncSession,
+) -> None:
+    visits = VisitStore(db_session)
+    await visits.upsert(make_visit_upsert())
+    await visits.upsert(make_visit_upsert(instrument=SECOND_INSTRUMENT))
+    store = ObsCoreStore(db_session)
+    record = make_obscore()
+    linked = record.model_copy(
+        update={"instrument": INSTRUMENT, "visitid": VISIT_ID}
+    )
+    await store.upsert(linked)
+
+    updated = await store.upsert(make_obscore(lsst_band="r"))
+    assert (updated.instrument, updated.visitid) == (INSTRUMENT, VISIT_ID)
+    assert updated.lsst_band == "r"
+
+    reassigned, unlinked = await store.upsert_many(
+        [
+            linked.model_copy(update={"instrument": SECOND_INSTRUMENT}),
+            make_obscore(obs_id="standalone"),
+        ]
+    )
+    assert (reassigned.instrument, reassigned.visitid) == (
+        SECOND_INSTRUMENT,
+        VISIT_ID,
+    )
+    assert (unlinked.instrument, unlinked.visitid) == (None, None)
+    assert await store.get_by_obs_id(record.obs_id) == reassigned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instrument", "visitid"),
+    [(INSTRUMENT, None), (None, VISIT_ID), (SECOND_INSTRUMENT, VISIT_ID)],
+)
+async def test_upsert_rejects_invalid_visit_links(
+    db_session: AsyncSession, instrument: str | None, visitid: int | None
+) -> None:
+    await VisitStore(db_session).upsert(make_visit_upsert())
+    store = ObsCoreStore(db_session)
+    record = make_obscore()
+    existing = await store.upsert(
+        record.model_copy(
+            update={"instrument": INSTRUMENT, "visitid": VISIT_ID}
+        )
+    )
+    invalid = {"instrument": instrument, "visitid": visitid}
+
+    with pytest.raises(IntegrityError, match="obscore_visit_fkey"):
+        await store.upsert(
+            make_obscore(obs_id="new").model_copy(update=invalid)
+        )
+    with pytest.raises(IntegrityError, match="obscore_visit_fkey"):
+        await store.upsert(record.model_copy(update=invalid))
+
+    assert await store.get_by_obs_id(record.obs_id) == existing
 
 
 @pytest.mark.asyncio
