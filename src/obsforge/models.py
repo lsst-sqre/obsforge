@@ -187,6 +187,10 @@ class ObsCoreRecord(BaseModel):
 
     lsst_tract: int | None
 
+    instrument: str | None = None
+
+    visitid: int | None = None
+
 
 class ObsCoreUpsert(ObsCoreRecord):
     """ObsCore record supplied for database upsert."""
