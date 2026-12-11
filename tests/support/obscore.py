@@ -67,5 +67,5 @@ def make_obscore_upsert(**overrides: Any) -> ObsCoreUpsert:
 def make_obscore_row(**overrides: Any) -> dict[str, Any]:
     """Make a row dictionary returned by the dax_obscore exporter."""
     return make_obscore_upsert(**overrides).model_dump(
-        exclude={"access_estsize"}
+        exclude={"access_estsize", "instrument", "visitid"}
     )
