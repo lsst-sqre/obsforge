@@ -140,6 +140,16 @@ The abort command must run while the queued arq job still exists, otherwise it r
 {"detail":"Queued job not found"}
 ```
 
+Use the purge flag to permanently delete a job in PostgreSQL phase
+`COMPLETED` or `ERROR` and its linked enrichment outputs.
+
+```sh
+curl -i -sS -X DELETE "$BASE/jobs/$JOB_ID?purge=true"
+```
+
+Purge deletes the job and its Visit, VisitDetector, and ObsCore rows in one
+transaction. Register the visit again to get a new job ID.
+
 ## Quix streams integration
 
 ObsForge can run Quix Streams pipelines defined as YAML files in

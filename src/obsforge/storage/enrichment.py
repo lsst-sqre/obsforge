@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from obsforge.exceptions import (
+    EnrichmentJobNotPurgeableError,
     InvalidEnrichmentJobTransitionError,
     UnknownEnrichmentJobError,
     UnknownEnrichmentJobVisitError,
@@ -76,7 +77,9 @@ class EnrichmentJobStore:
                 job = await self._get_by_id(job_id)
             else:
                 job = await self._get_by_instrument_visit(
-                    registration.instrument, registration.visit
+                    registration.instrument,
+                    registration.visit,
+                    for_update=True,
                 )
                 if job.phase == EnrichmentJobPhase.ERROR:
                     job.registration_payload = payload
@@ -107,6 +110,23 @@ class EnrichmentJobStore:
         async with self._session.begin():
             job = await self._get_by_instrument_visit(instrument, visit)
             return self._serialize(job)
+
+    @retry_async_transaction
+    async def purge(
+        self, job_id: int, *, allowed_phases: Sequence[EnrichmentJobPhase]
+    ) -> SerializedEnrichmentJob:
+        """Delete the job and its outputs under the same row lock."""
+        async with self._session.begin():
+            job = await self._get_by_id(job_id, for_update=True)
+            if job.phase not in allowed_phases:
+                raise EnrichmentJobNotPurgeableError(job_id, job.phase)
+
+            deleted = self._serialize(job)
+            await EnrichmentOutputStore(self._session).delete_in_transaction(
+                instrument=job.instrument, visit_id=job.visit
+            )
+            await self._session.delete(job)
+            return deleted
 
     @retry_async_transaction
     async def set_arq_job_id_and_mark_queued(
@@ -259,12 +279,14 @@ class EnrichmentJobStore:
         return job
 
     async def _get_by_instrument_visit(
-        self, instrument: str, visit: int
+        self, instrument: str, visit: int, *, for_update: bool = False
     ) -> SQLEnrichmentJob:
         stmt = select(SQLEnrichmentJob).where(
             SQLEnrichmentJob.instrument == instrument,
             SQLEnrichmentJob.visit == visit,
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         job = (await self._session.execute(stmt)).scalar_one_or_none()
         if not job:
             raise UnknownEnrichmentJobVisitError(instrument, visit)

@@ -1,5 +1,6 @@
 """Business logic for visit enrichment jobs."""
 
+from collections.abc import Sequence
 from typing import Protocol
 
 import structlog
@@ -40,6 +41,10 @@ class EnrichmentJobStoreProtocol(Protocol):
     async def get(self, job_id: int) -> SerializedEnrichmentJob: ...
 
     async def get_internal(self, job_id: int) -> StoredEnrichmentJob: ...
+
+    async def purge(
+        self, job_id: int, *, allowed_phases: Sequence[EnrichmentJobPhase]
+    ) -> SerializedEnrichmentJob: ...
 
     async def mark_queued(self, job_id: int) -> SerializedEnrichmentJob: ...
 
@@ -162,6 +167,17 @@ class EnrichmentJobService:
                     )
                 )
         return self._public(job)
+
+    async def purge(self, job_id: int) -> None:
+        """Permanently delete a terminal job and its visit outputs."""
+        job = await self._store.purge(
+            job_id,
+            allowed_phases=(
+                EnrichmentJobPhase.COMPLETED,
+                EnrichmentJobPhase.ERROR,
+            ),
+        )
+        self._logger_for_job(job).info("Purged enrichment job and outputs")
 
     async def abort(self, job_id: int) -> bool:
         """Abort an enqueued enrichment job."""

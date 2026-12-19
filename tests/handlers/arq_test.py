@@ -59,6 +59,14 @@ async def test_mock_arq_queue_status_overlay(
     assert response.status_code == 200
     assert response.json()["phase"] == "COMPLETED"
 
+    response = await client.delete(f"/obsforge/jobs/{job_id}?purge=true")
+
+    assert response.status_code == 409
+    assert response.json()["detail"][0]["type"] == (
+        "enrichment_job_not_purgeable"
+    )
+    assert (await store.get(job_id)).phase.value == "QUEUED"
+
 
 @pytest.mark.asyncio
 async def test_mock_arq_queue_abort(
@@ -79,3 +87,9 @@ async def test_mock_arq_queue_abort(
     seen = await store.get(job_id)
     assert seen.phase.value == "ERROR"
     assert seen.error_code == "JobAborted"
+
+    response = await client.delete(f"/obsforge/jobs/{job_id}")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Queued job not found"
+    assert (await store.get(job_id)).error_code == "JobAborted"

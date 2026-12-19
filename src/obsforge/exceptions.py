@@ -6,6 +6,7 @@ from safir.fastapi import ClientRequestError
 from obsforge.schema import EnrichmentJobPhase
 
 __all__ = [
+    "EnrichmentJobNotPurgeableError",
     "InvalidEnrichmentJobTransitionError",
     "UnknownEnrichmentJobError",
     "UnknownEnrichmentJobVisitError",
@@ -13,6 +14,20 @@ __all__ = [
     "UnknownVisitDetectorRecordError",
     "UnknownVisitRecordError",
 ]
+
+
+class EnrichmentJobNotPurgeableError(ClientRequestError):
+    """Raised when a job is still active during a purge request."""
+
+    error = "enrichment_job_not_purgeable"
+    status_code = status.HTTP_409_CONFLICT
+
+    def __init__(self, job_id: int, phase: EnrichmentJobPhase) -> None:
+        super().__init__(
+            f"Cannot purge enrichment job {job_id} in phase {phase.value}"
+        )
+        self.job_id = job_id
+        self.phase = phase
 
 
 class UnknownEnrichmentJobError(ClientRequestError):
