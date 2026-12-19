@@ -31,6 +31,15 @@ class EnrichmentOutputStore:
     ) -> None:
         """Upsert the visit, its detectors, and its ObsCore records."""
         async with self._session.begin():
-            await self._visits.upsert_in_transaction(visit)
-            await self._detectors.upsert_many_in_transaction(detectors)
-            await self._obscore.upsert_many_in_transaction(obscore)
+            await self.write_in_transaction(visit, detectors, obscore)
+
+    async def write_in_transaction(
+        self,
+        visit: VisitUpsert,
+        detectors: Sequence[VisitDetectorUpsert],
+        obscore: Sequence[ObsCoreUpsert],
+    ) -> None:
+        """Write the outputs within a transaction opened by the caller."""
+        await self._visits.upsert_in_transaction(visit)
+        await self._detectors.upsert_many_in_transaction(detectors)
+        await self._obscore.upsert_many_in_transaction(obscore)

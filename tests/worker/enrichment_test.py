@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 import structlog
+from arq.jobs import deserialize_result, serialize_result
 from arq.worker import Retry
 from fastapi import FastAPI
 from pydantic import SecretStr, ValidationError
@@ -32,6 +33,7 @@ from obsforge.schema import EnrichmentJobPhase
 from obsforge.storage import (
     DuplicateObsCoreBatchError,
     EnrichmentJobStore,
+    EnrichmentOutputStore,
     ObsCoreStore,
     VisitDetectorStore,
     VisitStore,
@@ -274,7 +276,7 @@ async def test_run_enrichment_marks_completed(
     ("second_instrument", "second_visit_id"),
     [(INSTRUMENT, VISIT_ID + 1), (SECOND_INSTRUMENT, VISIT_ID)],
 )
-async def test_enrich_visit_preserves_shared_detector_history(
+async def test_run_enrichment_preserves_shared_detector_history(
     app: FastAPI,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
@@ -336,11 +338,30 @@ async def test_enrich_visit_preserves_shared_detector_history(
             )
 
     jobs = EnrichmentJobStore(db_session)
-    first_job = await jobs.add_or_get(make_enrichment_registration(VISIT_ID))
-    second_job = await jobs.add_or_get(
-        make_enrichment_registration(
-            second_visit_id, instrument=second_instrument
-        )
+    first_registration = make_enrichment_registration(VISIT_ID)
+    second_registration = make_enrichment_registration(
+        second_visit_id, instrument=second_instrument
+    )
+    first_job = await jobs.add_or_get(first_registration)
+    second_job = await jobs.add_or_get(second_registration)
+    outputs = EnrichmentOutputStore(db_session)
+    first_outputs = FakeButlerAdapter().fetch_visit_records(first_registration)
+    await outputs.write(first_outputs.visit, first_outputs.detectors, [])
+    second_outputs = FakeButlerAdapter().fetch_visit_records(
+        second_registration
+    )
+    await outputs.write(
+        second_outputs.visit,
+        second_outputs.detectors,
+        [
+            make_obscore_upsert(
+                obs_id=f"obscore-{second_instrument}-{second_visit_id}",
+                instrument_name=second_instrument,
+                lsst_visit=second_visit_id,
+                instrument=second_instrument,
+                visitid=second_visit_id,
+            )
+        ],
     )
     monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
     monkeypatch.setattr(enrichment, "ButlerAdapter", FakeButlerAdapter)
@@ -360,16 +381,8 @@ async def test_enrich_visit_preserves_shared_detector_history(
     )
     assert (existing.instrument, existing.visitid) == (None, None)
 
-    await enrichment.enrich_visit(
-        first_job.id, session=db_session, context=context
-    )
-    await enrichment.enrich_visit(
-        second_job.id, session=db_session, context=context
-    )
     observations[INSTRUMENT, VISIT_ID] = ("i", "i_39", 1.9)
-    await enrichment.enrich_visit(
-        first_job.id, session=db_session, context=context
-    )
+    await enrichment.run_enrichment(context, first_job.id)
 
     obscore = await obscore_store.get_by_obs_id(first_obs_id)
     assert (obscore.instrument, obscore.visitid) == (INSTRUMENT, VISIT_ID)
@@ -409,9 +422,7 @@ async def test_enrich_visit_preserves_shared_detector_history(
     assert second[0].seeing == pytest.approx(2.0)
 
     observations[second_instrument, second_visit_id] = ("g", "g_01", 2.1)
-    await enrichment.enrich_visit(
-        second_job.id, session=db_session, context=context
-    )
+    await enrichment.run_enrichment(context, second_job.id)
     first = await detector_store.get_by_visit_id(INSTRUMENT, VISIT_ID)
     second = await detector_store.get_by_visit_id(
         second_instrument, second_visit_id
@@ -419,6 +430,75 @@ async def test_enrich_visit_preserves_shared_detector_history(
     assert len(first) == len(second) == 1
     assert first[0].seeing == pytest.approx(1.9)
     assert second[0].seeing == pytest.approx(2.1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instrument", "visit"),
+    [(SECOND_INSTRUMENT, VISIT_ID), (INSTRUMENT, VISIT_ID + 1)],
+)
+async def test_worker_rejects_obscore_for_wrong_visit(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    instrument: str,
+    visit: int,
+) -> None:
+    class FakeDaxObsCoreAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def iter_visit_records(
+            self, registration: VisitRegistration
+        ) -> Iterator[ObsCoreUpsert]:
+            yield make_obscore_upsert(
+                instrument_name=instrument, lsst_visit=visit
+            )
+
+    jobs = EnrichmentJobStore(db_session)
+    job = await jobs.add_or_get(make_enrichment_registration(VISIT_ID))
+    monkeypatch.setattr(enrichment, "DaxObsCoreAdapter", FakeDaxObsCoreAdapter)
+
+    with pytest.raises(enrichment.ObsCoreVisitMismatchError) as exc:
+        await enrichment.run_enrichment(
+            {
+                "labeled_butler_factory": object(),
+                "obscore_config": object(),
+                "obscore_dataset_type": "preliminary_visit_image",
+                "visit_dataset_type": "visit_table",
+                "visit_detector_dataset_type": "visit_detector_table",
+                "butler_access_token": SecretStr("worker-token"),
+            },
+            job.id,
+        )
+
+    failed = await jobs.get(job.id)
+    assert failed.phase == EnrichmentJobPhase.ERROR
+    assert failed.error_code == "ObsCoreVisitMismatchError"
+    message = (
+        f"ObsCore record {DATASET_ID} has instrument {instrument!r} and visit "
+        f"{visit}, expected instrument {INSTRUMENT!r} and visit {VISIT_ID}"
+    )
+    assert failed.error_message == message
+
+    payload = serialize_result(
+        function="run_enrichment",
+        args=(job.id,),
+        kwargs={},
+        job_try=1,
+        enqueue_time_ms=1000,
+        success=False,
+        result=exc.value,
+        start_ms=1001,
+        finished_ms=1002,
+        ref="test-job",
+        queue_name=config.arq_queue_name,
+        job_id="test-job",
+    )
+    assert payload is not None
+    decoded = deserialize_result(payload)
+    assert decoded.success is False
+    assert type(decoded.result) is enrichment.ObsCoreVisitMismatchError
+    assert str(decoded.result) == message
 
 
 @pytest.mark.asyncio
