@@ -8,6 +8,24 @@ from pydantic import HttpUrl, SecretStr, ValidationError
 from obsforge.config import Config
 
 
+def test_visit_dataset_types_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OBSFORGE_VISIT_DATASET_TYPE", raising=False)
+    monkeypatch.delenv("OBSFORGE_VISIT_DETECTOR_DATASET_TYPE", raising=False)
+    settings = Config()
+    assert settings.visit_dataset_type == "visit_table"
+    assert settings.visit_detector_dataset_type == "visit_detector_table"
+
+    monkeypatch.setenv("OBSFORGE_VISIT_DATASET_TYPE", "custom_visit")
+    monkeypatch.setenv(
+        "OBSFORGE_VISIT_DETECTOR_DATASET_TYPE", "custom_visit_detector"
+    )
+    settings = Config()
+    assert settings.visit_dataset_type == "custom_visit"
+    assert settings.visit_detector_dataset_type == "custom_visit_detector"
+
+
 def test_worker_path_settings_resolve_from_raw_env_strings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
