@@ -116,6 +116,18 @@ class Config(BaseSettings):
         description="Dataset type selected from the ObsCore exporter config",
     )
 
+    visit_dataset_type: str = Field(
+        "visit_table",
+        title="Visit dataset type",
+        description="Butler dataset type containing Visit metadata",
+    )
+
+    visit_detector_dataset_type: str = Field(
+        "visit_detector_table",
+        title="VisitDetector dataset type",
+        description="Butler dataset type containing VisitDetector metadata",
+    )
+
     log_level: LogLevel = Field(
         LogLevel.INFO, title="Log level of the application's logger"
     )

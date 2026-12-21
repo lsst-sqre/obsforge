@@ -28,21 +28,27 @@ export OBSFORGE_ALEMBIC_CONFIG_PATH=./alembic.ini
 ```
 
 The FastAPI app can register jobs with only Postgres and Redis configured. To
-run the worker and populate ObsCore rows, also configure the Prompt Butler
-repository and the ObsCore exporter config:
+run the worker and populate ObsCore, Visit, and VisitDetector rows, also
+configure the Prompt Butler repository and the ObsCore exporter config:
 
 ```sh
 export OBSFORGE_BUTLER_LABEL=prompt
 export OBSFORGE_BUTLER_REPOSITORY=/path/to/prompt/butler
 export OBSFORGE_OBSCORE_CONFIG=/path/to/prompt.yaml
-export OBSFORGE_OBSCORE_DATASET_TYPE=preliminary_visit_image
 ```
-
 The worker uses a remote Butler and requires a service token:
 
 ```sh
 export OBSFORGE_BUTLER_ACCESS_TOKEN=...
 ```
+
+The worker accepts three optional Butler dataset type settings.
+
+| Environment variable | Default | What it selects |
+| --- | --- | --- |
+| `OBSFORGE_OBSCORE_DATASET_TYPE` | `preliminary_visit_image` | The image dataset type passed to the ObsCore exporter. The exporter configuration must define that type, and the registration must include at least one matching UUID. |
+| `OBSFORGE_VISIT_DATASET_TYPE` | `visit_table` | The Butler table that supplies Visit metadata. The registration must include exactly one matching UUID. |
+| `OBSFORGE_VISIT_DETECTOR_DATASET_TYPE` | `visit_detector_table` | The Butler table that supplies per-detector metadata for the visit. The registration must include exactly one matching UUID. |
 
 To enable debug-level application logs, also set:
 
@@ -79,6 +85,14 @@ PAYLOAD='{
     {
       "dataset_type": "preliminary_visit_image",
       "id": "019ba0a6-0173-765f-bf27-56884ff9342a"
+    },
+    {
+      "dataset_type": "visit_table",
+      "id": "01a1b340-154e-7fce-b26c-b671f660788f"
+    },
+    {
+      "dataset_type": "visit_detector_table",
+      "id": "01a1b340-154e-7fce-b26c-b671f6607890"
     }
   ],
   "timespan": {
@@ -102,11 +116,10 @@ curl -sS "$BASE/jobs/$JOB_ID" | jq .
 ```
 
 The `datasets` entries are persisted in the job's `registration_payload`.
-During enrichment, the worker selects entries whose `dataset_type` matches
-`OBSFORGE_OBSCORE_DATASET_TYPE`, uses their UUIDs to constrain
-`lsst.dax.obscore`, and upserts the returned ObsCore records into ObsDB.
+During enrichment, the worker selects entries whose `dataset_type` matches the
+dataset types configured in ObsForge.
 
-Registering the same `instrument` and `visit` pair again is idempotent:
+To retry a job in ERROR, you can update the PAYLOAD with new datasets for the same instrument and visit.
 
 ```sh
 curl -sS \

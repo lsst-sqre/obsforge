@@ -1,6 +1,15 @@
 """SQLAlchemy schema for the ObsCore table."""
 
-from sqlalchemy import DDL, BigInteger, Float, Integer, event
+from sqlalchemy import (
+    DDL,
+    BigInteger,
+    Float,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    Text,
+    event,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import SchemaBase
@@ -25,7 +34,16 @@ class ObsCore(SchemaBase):
     """ObsCore observation metadata enriched by ObsForge."""
 
     __tablename__ = "obscore"
-    __table_args__ = ({"schema": _IVOA_SCHEMA},)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["instrument", "visitid"],
+            ["visit.instrument", "visit.visitid"],
+            name="obscore_visit_fkey",
+            match="FULL",
+        ),
+        Index("obscore_instrument_visitid_idx", "instrument", "visitid"),
+        {"schema": _IVOA_SCHEMA},
+    )
 
     dataproduct_type: Mapped[str] = mapped_column(
         nullable=False,
@@ -297,4 +315,16 @@ class ObsCore(SchemaBase):
             "Upper level of LSST coadd skymap hierarchy",
             "meta.id",
         ),
+    )
+    instrument: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        info=_info(
+            "", "Butler instrument linked to this observation", "meta.id;instr"
+        ),
+    )
+    visitid: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        info=_info("", "Visit ID linked to this observation", "meta.id;obs"),
     )

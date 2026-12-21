@@ -55,11 +55,20 @@ class DaxObsCoreAdapter:
         cfg.select_dataset_types([self._dataset_type])
         # Use the globally unique Butler dataset UUID as `obs_id`.
         cfg.dataset_types[self._dataset_type].obs_id_fmt = "{id}"
+        # Butler resolves bind names before dimensions in WHERE expressions.
         cfg.dataset_type_constraints = {
             self._dataset_type: [
                 WhereBind(
-                    where="dataset_id IN (:dataset_ids)",
-                    bind={"dataset_ids": dataset_ids},
+                    where=(
+                        "dataset_id IN (:dataset_ids) "
+                        "AND instrument = :registered_instrument "
+                        "AND visit = :registered_visit"
+                    ),
+                    bind={
+                        "dataset_ids": dataset_ids,
+                        "registered_instrument": registration.instrument,
+                        "registered_visit": registration.visit,
+                    },
                 )
             ]
         }
