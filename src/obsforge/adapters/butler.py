@@ -44,11 +44,19 @@ class ButlerDatasetCardinalityError(ValueError):
 
 
 class ButlerDatasetNotFoundError(ValueError):
-    """Raised when a registered dataset UUID is unknown to the Butler."""
+    """Raised when a registered dataset UUID is unknown to Butler."""
 
-    def __init__(self, dataset_id: UUID) -> None:
-        super().__init__(f"Butler dataset {dataset_id} was not found")
+    def __init__(
+        self, dataset_id: UUID, *, dataset_type: str | None = None
+    ) -> None:
+        # arq pickles the constructor argument and exception state.
+        super().__init__(dataset_id)
         self.dataset_id = dataset_id
+        self.dataset_type = dataset_type
+
+    @override
+    def __str__(self) -> str:
+        return f"Butler dataset {self.dataset_id} was not found"
 
 
 class ButlerDatasetTypeError(ValueError):
@@ -226,7 +234,9 @@ class ButlerAdapter:
     ) -> Table:
         ref = butler.get_dataset(dataset_id)
         if ref is None:
-            raise ButlerDatasetNotFoundError(dataset_id)
+            raise ButlerDatasetNotFoundError(
+                dataset_id, dataset_type=dataset_type
+            )
         actual_type = ref.datasetType.name
         if actual_type != dataset_type:
             raise ButlerDatasetTypeError(

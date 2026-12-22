@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import structlog
 from arq.worker import Retry
-from lsst.daf.butler import LabeledButlerFactory
+from lsst.daf.butler import LabeledButlerFactory, MissingDatasetTypeError
 from lsst.dax.obscore import ExporterConfig
 from pydantic import SecretStr
 from safir.dependencies.db_session import db_session_dependency
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from obsforge.adapters import (
     ButlerAdapter,
+    ButlerDatasetNotFoundError,
     ButlerVisitRecords,
     DaxObsCoreAdapter,
 )
@@ -207,16 +208,26 @@ async def run_enrichment(ctx: dict[Any, Any], job_id: int) -> None:
             )
         raise
     except Exception as e:
-        logger.exception(
+        error_code = type(e).__name__
+        error_message = str(e)
+        if isinstance(
+            e, (MissingDatasetTypeError, ButlerDatasetNotFoundError)
+        ):
+            logger = logger.bind(butler_label=config.butler_label)
+            if isinstance(e, ButlerDatasetNotFoundError):
+                logger = logger.bind(
+                    dataset_id=str(e.dataset_id),
+                    dataset_type=e.dataset_type,
+                )
+        # arq owns traceback logging for failures raised by this worker.
+        logger.error(  # noqa: TRY400
             "Enrichment job failed",
-            error_code=type(e).__name__,
-            error_message=str(e),
+            error_code=error_code,
+            error_message=error_message,
         )
         with suppress(UnknownEnrichmentJobError):
             await service.mark_failed(
-                job_id,
-                error_code=type(e).__name__,
-                error_message=str(e),
+                job_id, error_code=error_code, error_message=error_message
             )
         raise
     finally:

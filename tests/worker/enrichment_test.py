@@ -919,6 +919,7 @@ async def test_worker_startup_initializes_obscore_context(
     monkeypatch.setattr(
         worker_main, "configure_logging", lambda **kwargs: None
     )
+    monkeypatch.setattr(worker_main, "_configure_arq_logging", lambda: None)
 
     ctx: dict[Any, Any] = {}
     with capture_logs() as logs:
@@ -950,6 +951,7 @@ async def test_worker_startup_requires_obscore_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test worker startup reports all missing ObsCore settings."""
+    monkeypatch.setattr(worker_main, "_configure_arq_logging", lambda: None)
     monkeypatch.setattr(config, "butler_repository", None)
     monkeypatch.setattr(config, "butler_access_token", None)
     monkeypatch.setattr(config, "obscore_config", None)

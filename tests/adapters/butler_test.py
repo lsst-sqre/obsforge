@@ -1,7 +1,8 @@
 """Tests for the Prompt Butler Visit adapter."""
 
 import math
-from typing import Any, cast
+import pickle
+from typing import Any, cast, override
 from uuid import UUID
 
 import numpy as np
@@ -276,6 +277,32 @@ def test_rejects_unknown_dataset_uuid() -> None:
     with pytest.raises(ButlerDatasetNotFoundError) as exc_info:
         adapter.fetch_visit_records(make_registration())
     assert exc_info.value.dataset_id == VISIT_DATASET_ID
+    assert exc_info.value.dataset_type == DEFAULT_DATASET_TYPES[0]
+
+
+def test_decodes_retained_single_dataset_error() -> None:
+    """Decode an error stored with a formatted constructor argument."""
+    message = f"Butler dataset {VISIT_DATASET_ID} was not found"
+
+    class LegacyError:
+        @override
+        def __reduce__(
+            self,
+        ) -> tuple[
+            type[ButlerDatasetNotFoundError], tuple[str], dict[str, UUID]
+        ]:
+            return (
+                ButlerDatasetNotFoundError,
+                (message,),
+                {"dataset_id": VISIT_DATASET_ID},
+            )
+
+    decoded = pickle.loads(pickle.dumps(LegacyError()))
+
+    assert isinstance(decoded, ButlerDatasetNotFoundError)
+    assert decoded.dataset_id == VISIT_DATASET_ID
+    assert decoded.dataset_type is None
+    assert str(decoded) == message
 
 
 @pytest.mark.parametrize("table_index", [0, 1], ids=["visit", "detector"])

@@ -1,17 +1,31 @@
 """Configuration for the ObsForge arq worker."""
 
+import logging
 import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
 import structlog
-from lsst.daf.butler import ButlerConfig, LabeledButlerFactory
+from lsst.daf.butler import (
+    ButlerConfig,
+    LabeledButlerFactory,
+    MissingDatasetTypeError,
+)
 from lsst.dax.obscore import ExporterConfig
 from pydantic import BaseModel, HttpUrl, SecretStr
 from safir.dependencies.db_session import db_session_dependency
-from safir.logging import configure_logging
-from structlog.stdlib import BoundLogger
+from safir.logging import add_log_severity, configure_logging
+from structlog.processors import JSONRenderer, format_exc_info
+from structlog.stdlib import BoundLogger, ProcessorFormatter, add_logger_name
 
+from obsforge.adapters import (
+    ButlerDatasetCardinalityError,
+    ButlerDatasetInstrumentError,
+    ButlerDatasetNotFoundError,
+    ButlerDatasetTypeError,
+    MissingObsCoreDatasetError,
+    VisitNotFoundInDatasetError,
+)
 from obsforge.config import config
 from obsforge.worker.functions import run_enrichment
 
@@ -24,6 +38,45 @@ class _WorkerObsCoreSettings(BaseModel):
     butler_repository: HttpUrl | Path
     butler_access_token: SecretStr
     obscore_config: HttpUrl | Path
+
+
+def _keep_arq_record(record: logging.LogRecord) -> bool:
+    """Skip known dataset failures already logged by ObsForge."""
+    return not (
+        record.exc_info
+        and isinstance(
+            record.exc_info[1],
+            (
+                MissingDatasetTypeError,
+                ButlerDatasetCardinalityError,
+                ButlerDatasetInstrumentError,
+                ButlerDatasetNotFoundError,
+                ButlerDatasetTypeError,
+                MissingObsCoreDatasetError,
+                VisitNotFoundInDatasetError,
+            ),
+        )
+    )
+
+
+def _configure_arq_logging() -> None:
+    """Emit each arq worker log as one JSON record after startup."""
+    handler = logging.StreamHandler()
+    handler.addFilter(_keep_arq_record)
+    handler.setFormatter(
+        ProcessorFormatter(
+            foreign_pre_chain=[add_logger_name, add_log_severity],
+            processors=[
+                ProcessorFormatter.remove_processors_meta,
+                format_exc_info,
+                JSONRenderer(),
+            ],
+        )
+    )
+    logger = logging.getLogger("arq.worker")
+    logger.handlers = [handler]
+    # Keep inheriting the level set by the arq CLI on its parent logger.
+    logger.propagate = False
 
 
 def _initialize_obscore_context(
@@ -58,6 +111,7 @@ async def startup(ctx: dict[Any, Any]) -> None:
         log_level=config.log_level,
         name="obsforge",
     )
+    _configure_arq_logging()
     logger = structlog.get_logger("obsforge.worker").bind(
         worker_instance=uuid.uuid4().hex
     )
