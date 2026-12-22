@@ -12,7 +12,11 @@ from .butler import (
     InvalidButlerTableError,
     VisitNotFoundInDatasetError,
 )
-from .obscore import DaxObsCoreAdapter, MissingObsCoreDatasetError
+from .obscore import (
+    DaxObsCoreAdapter,
+    MissingObsCoreDatasetError,
+    ObsCoreDatasetNotFoundError,
+)
 
 __all__ = [
     "ButlerAdapter",
@@ -26,5 +30,6 @@ __all__ = [
     "DuplicateVisitRowsError",
     "InvalidButlerTableError",
     "MissingObsCoreDatasetError",
+    "ObsCoreDatasetNotFoundError",
     "VisitNotFoundInDatasetError",
 ]

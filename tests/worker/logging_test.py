@@ -18,6 +18,7 @@ from safir.logging import Profile
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import obsforge.adapters.obscore as obscore_adapter
 from obsforge.adapters import (
     ButlerDatasetCardinalityError,
     ButlerDatasetInstrumentError,
@@ -25,6 +26,7 @@ from obsforge.adapters import (
     ButlerDatasetTypeError,
     DaxObsCoreAdapter,
     MissingObsCoreDatasetError,
+    ObsCoreDatasetNotFoundError,
     VisitNotFoundInDatasetError,
 )
 from obsforge.config import config
@@ -32,7 +34,12 @@ from obsforge.schema import EnrichmentJobPhase, ObsCore, Visit, VisitDetector
 from obsforge.storage import EnrichmentJobStore
 from obsforge.worker import main as worker_main
 from tests.support.butler import FakeButler, FakeButlerFactory, FakeDatasetRef
-from tests.support.obscore import DATASET_ID, make_obscore_upsert
+from tests.support.obscore import (
+    DATASET_ID,
+    SECOND_DATASET_ID,
+    make_obscore_row,
+    make_obscore_upsert,
+)
 from tests.support.registration import make_visit_registration
 from tests.support.visit import (
     INSTRUMENT,
@@ -391,6 +398,93 @@ async def test_arq_logs_missing_obscore_registration_once(
     assert failure["enrichment_job_id"] == job.id
     assert failure["error_code"] == error_code
     assert failure["error_message"] == message
+    assert "exception" not in failure
+    assert tracebacks == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("restore_worker_logging")
+@pytest.mark.parametrize(
+    ("returned_ids", "missing_ids"),
+    [
+        ((DATASET_ID,), (SECOND_DATASET_ID,)),
+        ((), (SECOND_DATASET_ID, DATASET_ID)),
+    ],
+    ids=["partial", "empty"],
+)
+async def test_arq_fails_on_unmatched_obscore_uuids(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    obscore_dataset_type: str,
+    *,
+    returned_ids: tuple[UUID, ...],
+    missing_ids: tuple[UUID, ...],
+) -> None:
+    """A partial or empty ObsCore export prevents any job output writes."""
+
+    class StubExporter:
+        def __init__(self, *_: object) -> None:
+            pass
+
+        def iter_records(self) -> Iterator[dict[str, Any]]:
+            for dataset_id in returned_ids:
+                yield make_obscore_row(obs_id=str(dataset_id))
+
+    visit_id, detector_id = uuid4(), uuid4()
+    butler_factory = FakeButlerFactory(
+        FakeButler(
+            {
+                visit_id: ("visit_table", make_visit_table()),
+                detector_id: (
+                    "visit_detector_table",
+                    make_visit_detector_table(),
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(
+        worker_main, "LabeledButlerFactory", lambda **kwargs: butler_factory
+    )
+    monkeypatch.setattr(obscore_adapter, "ObscoreExporter", StubExporter)
+    registration = make_visit_registration(
+        datasets=[
+            {"dataset_type": obscore_dataset_type, "id": DATASET_ID},
+            {"dataset_type": obscore_dataset_type, "id": SECOND_DATASET_ID},
+            {"dataset_type": "visit_table", "id": visit_id},
+            {"dataset_type": "visit_detector_table", "id": detector_id},
+        ]
+    )
+    store = EnrichmentJobStore(db_session)
+    created = await store.add_or_get(registration)
+    await store.mark_queued(created.id)
+
+    result = await run_failed_arq_job(created.id)
+
+    assert isinstance(result.result, ObsCoreDatasetNotFoundError)
+    assert result.result.missing_dataset_ids == missing_ids
+    seen = await store.get(created.id)
+    assert seen.phase == EnrichmentJobPhase.ERROR
+    assert seen.error_code == "ObsCoreDatasetNotFoundError"
+    assert seen.error_message == str(result.result)
+    for model in (ObsCore, Visit, VisitDetector):
+        assert (
+            await db_session.scalar(select(func.count()).select_from(model))
+            == 0
+        )
+
+    errors, tracebacks = read_error_logs(capsys)
+    (failure,) = errors
+    assert failure["event"] == "Enrichment job failed"
+    assert failure["enrichment_job_id"] == created.id
+    assert failure["job_try"] == 1
+    assert failure["error_code"] == "ObsCoreDatasetNotFoundError"
+    assert failure["butler_label"] == "prompt"
+    assert failure["dataset_type"] == obscore_dataset_type
+    assert failure["missing_dataset_ids"] == [
+        str(value) for value in missing_ids
+    ]
+    assert "dataset_id" not in failure
     assert "exception" not in failure
     assert tracebacks == 0
 

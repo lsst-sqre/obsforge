@@ -18,6 +18,7 @@ from obsforge.adapters import (
     ButlerDatasetNotFoundError,
     ButlerVisitRecords,
     DaxObsCoreAdapter,
+    ObsCoreDatasetNotFoundError,
 )
 from obsforge.config import config
 from obsforge.exceptions import (
@@ -73,6 +74,29 @@ def _required_context_value(
     if value is None:
         raise MissingWorkerContextError(key)
     return value
+
+
+def _dataset_lookup_log_fields(
+    error: Exception, obscore_dataset_type: str | None
+) -> dict[str, str | list[str] | None]:
+    """Return the context available for dataset lookup failures."""
+    if isinstance(error, ButlerDatasetNotFoundError):
+        return {
+            "butler_label": config.butler_label,
+            "dataset_id": str(error.dataset_id),
+            "dataset_type": error.dataset_type,
+        }
+    if isinstance(error, ObsCoreDatasetNotFoundError):
+        return {
+            "butler_label": config.butler_label,
+            "dataset_type": obscore_dataset_type,
+            "missing_dataset_ids": [
+                str(dataset_id) for dataset_id in error.missing_dataset_ids
+            ],
+        }
+    if isinstance(error, MissingDatasetTypeError):
+        return {"butler_label": config.butler_label}
+    return {}
 
 
 async def enrich_visit(
@@ -210,20 +234,12 @@ async def run_enrichment(ctx: dict[Any, Any], job_id: int) -> None:
     except Exception as e:
         error_code = type(e).__name__
         error_message = str(e)
-        if isinstance(
-            e, (MissingDatasetTypeError, ButlerDatasetNotFoundError)
-        ):
-            logger = logger.bind(butler_label=config.butler_label)
-            if isinstance(e, ButlerDatasetNotFoundError):
-                logger = logger.bind(
-                    dataset_id=str(e.dataset_id),
-                    dataset_type=e.dataset_type,
-                )
         # arq owns traceback logging for failures raised by this worker.
         logger.error(  # noqa: TRY400
             "Enrichment job failed",
             error_code=error_code,
             error_message=error_message,
+            **_dataset_lookup_log_fields(e, ctx.get("obscore_dataset_type")),
         )
         with suppress(UnknownEnrichmentJobError):
             await service.mark_failed(

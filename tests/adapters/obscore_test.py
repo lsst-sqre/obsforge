@@ -2,13 +2,18 @@
 
 from collections.abc import Iterable, Iterator
 from typing import Any, ClassVar, cast
+from uuid import UUID
 
 import pytest
 from lsst.daf.butler import LabeledButlerFactory
 from lsst.dax.obscore import ExporterConfig
 
 import obsforge.adapters.obscore as obscore_adapter
-from obsforge.adapters import DaxObsCoreAdapter, MissingObsCoreDatasetError
+from obsforge.adapters import (
+    DaxObsCoreAdapter,
+    MissingObsCoreDatasetError,
+    ObsCoreDatasetNotFoundError,
+)
 from obsforge.models import ObsCoreUpsert
 from tests.support.obscore import (
     DATASET_ID,
@@ -109,7 +114,10 @@ def make_adapter(
 def test_iter_visit_records_constrains_exporter_by_dataset_ids_and_visit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    FakeObscoreExporter.rows = [make_obscore_row()]
+    FakeObscoreExporter.rows = [
+        make_obscore_row(obs_id=str(dataset_id))
+        for dataset_id in (DATASET_ID, SECOND_DATASET_ID)
+    ]
     FakeObscoreExporter.instances = []
     monkeypatch.setattr(
         obscore_adapter, "ObscoreExporter", FakeObscoreExporter
@@ -136,7 +144,9 @@ def test_iter_visit_records_constrains_exporter_by_dataset_ids_and_visit(
 
     records = list(adapter.iter_visit_records(registration))
 
-    assert records == [ObsCoreUpsert.model_validate(make_obscore_row())]
+    assert records == [
+        ObsCoreUpsert.model_validate(row) for row in FakeObscoreExporter.rows
+    ]
     assert factory.labels == ["prompt"]
     assert factory.access_tokens == ["worker-token"]
     assert config.copied_with_deep is True
@@ -166,6 +176,42 @@ def test_iter_visit_records_constrains_exporter_by_dataset_ids_and_visit(
     exporter = FakeObscoreExporter.instances[0]
     assert exporter.butler == "butler"
     assert exporter.config is config.copy
+
+
+@pytest.mark.parametrize(
+    ("returned_ids", "missing_ids"),
+    [
+        ((DATASET_ID,), (SECOND_DATASET_ID,)),
+        ((), (SECOND_DATASET_ID, DATASET_ID)),
+    ],
+)
+def test_iter_visit_records_requires_all_registered_matches(
+    monkeypatch: pytest.MonkeyPatch,
+    returned_ids: tuple[UUID, ...],
+    missing_ids: tuple[UUID, ...],
+) -> None:
+    FakeObscoreExporter.rows = [
+        make_obscore_row(obs_id=str(dataset_id)) for dataset_id in returned_ids
+    ]
+    monkeypatch.setattr(
+        obscore_adapter, "ObscoreExporter", FakeObscoreExporter
+    )
+    adapter = make_adapter(FakeExporterConfig(), FakeButlerFactory())
+    registration = make_visit_registration(
+        datasets=[
+            {"dataset_type": "preliminary_visit_image", "id": dataset_id}
+            for dataset_id in (
+                DATASET_ID,
+                SECOND_DATASET_ID,
+                SECOND_DATASET_ID,
+            )
+        ]
+    )
+
+    with pytest.raises(ObsCoreDatasetNotFoundError) as exc_info:
+        list(adapter.iter_visit_records(registration))
+
+    assert exc_info.value.missing_dataset_ids == missing_ids
 
 
 def test_iter_visit_records_rejects_missing_matching_dataset_ids(

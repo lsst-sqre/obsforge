@@ -24,6 +24,7 @@ from obsforge.adapters import (
     ButlerDatasetNotFoundError,
     ButlerDatasetTypeError,
     MissingObsCoreDatasetError,
+    ObsCoreDatasetNotFoundError,
     VisitNotFoundInDatasetError,
 )
 from obsforge.config import config
@@ -53,6 +54,7 @@ def _keep_arq_record(record: logging.LogRecord) -> bool:
                 ButlerDatasetNotFoundError,
                 ButlerDatasetTypeError,
                 MissingObsCoreDatasetError,
+                ObsCoreDatasetNotFoundError,
                 VisitNotFoundInDatasetError,
             ),
         )
