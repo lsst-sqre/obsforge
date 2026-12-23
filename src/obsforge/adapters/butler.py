@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from functools import partial
+from typing import Any, Self, override
 from uuid import UUID
 
 import numpy as np
@@ -37,6 +38,10 @@ class ButlerDatasetCardinalityError(ValueError):
         self.dataset_type = dataset_type
         self.count = count
 
+    @override
+    def __reduce__(self) -> tuple[type[Self], tuple[str, int], dict[str, Any]]:
+        return type(self), (self.dataset_type, self.count), vars(self)
+
 
 class ButlerDatasetNotFoundError(ValueError):
     """Raised when a registered dataset UUID is unknown to the Butler."""
@@ -61,6 +66,13 @@ class ButlerDatasetTypeError(ValueError):
         self.expected = expected
         self.actual = actual
 
+    @override
+    def __reduce__(self) -> tuple[partial[Self], tuple[UUID], dict[str, Any]]:
+        constructor = partial(
+            type(self), expected=self.expected, actual=self.actual
+        )
+        return constructor, (self.dataset_id,), vars(self)
+
 
 class ButlerDatasetInstrumentError(ValueError):
     """Raised when a dataset has a missing or unexpected instrument."""
@@ -75,6 +87,13 @@ class ButlerDatasetInstrumentError(ValueError):
         self.dataset_id = dataset_id
         self.expected = expected
         self.actual = actual
+
+    @override
+    def __reduce__(self) -> tuple[partial[Self], tuple[UUID], dict[str, Any]]:
+        constructor = partial(
+            type(self), expected=self.expected, actual=self.actual
+        )
+        return constructor, (self.dataset_id,), vars(self)
 
 
 class InvalidButlerTableError(ValueError):
@@ -94,6 +113,10 @@ class VisitNotFoundInDatasetError(ValueError):
         super().__init__(msg)
         self.visit = visit
         self.dataset_type = dataset_type
+
+    @override
+    def __reduce__(self) -> tuple[type[Self], tuple[int, str], dict[str, Any]]:
+        return type(self), (self.visit, self.dataset_type), vars(self)
 
 
 class DuplicateVisitRowsError(ValueError):
