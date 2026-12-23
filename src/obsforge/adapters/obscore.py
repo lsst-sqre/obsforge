@@ -1,6 +1,8 @@
 """Adapter for retrieving ObsCore records from `lsst.dax.obscore`."""
 
 from collections.abc import Iterator
+from typing import override
+from uuid import UUID
 
 from lsst.daf.butler import LabeledButlerFactory
 from lsst.dax.obscore import ExporterConfig, ObscoreExporter
@@ -8,7 +10,11 @@ from lsst.dax.obscore.config import WhereBind
 
 from obsforge.models import ObsCoreUpsert, VisitRegistration
 
-__all__ = ["DaxObsCoreAdapter", "MissingObsCoreDatasetError"]
+__all__ = [
+    "DaxObsCoreAdapter",
+    "MissingObsCoreDatasetError",
+    "ObsCoreDatasetNotFoundError",
+]
 
 
 class MissingObsCoreDatasetError(ValueError):
@@ -19,6 +25,21 @@ class MissingObsCoreDatasetError(ValueError):
             f"Registration payload does not include {dataset_type} datasets"
         )
         self.dataset_type = dataset_type
+
+
+class ObsCoreDatasetNotFoundError(ValueError):
+    """Raised when the ObsCore export omits registered dataset UUIDs."""
+
+    def __init__(self, missing_dataset_ids: tuple[UUID, ...]) -> None:
+        super().__init__(missing_dataset_ids)
+        self.missing_dataset_ids = missing_dataset_ids
+
+    @override
+    def __str__(self) -> str:
+        return (
+            "ObsCore export did not match all registered dataset UUIDs "
+            f"({len(self.missing_dataset_ids)} missing)"
+        )
 
 
 class DaxObsCoreAdapter:
@@ -42,7 +63,7 @@ class DaxObsCoreAdapter:
     def iter_visit_records(
         self, registration: VisitRegistration
     ) -> Iterator[ObsCoreUpsert]:
-        """Iterate over ObsCore records for matching visit datasets."""
+        """Iterate over ObsCore records and require all registered matches."""
         dataset_ids = [
             dataset.id
             for dataset in registration.datasets
@@ -55,11 +76,20 @@ class DaxObsCoreAdapter:
         cfg.select_dataset_types([self._dataset_type])
         # Use the globally unique Butler dataset UUID as `obs_id`.
         cfg.dataset_types[self._dataset_type].obs_id_fmt = "{id}"
+        # Butler resolves bind names before dimensions in WHERE expressions.
         cfg.dataset_type_constraints = {
             self._dataset_type: [
                 WhereBind(
-                    where="dataset_id IN (:dataset_ids)",
-                    bind={"dataset_ids": dataset_ids},
+                    where=(
+                        "dataset_id IN (:dataset_ids) "
+                        "AND instrument = :registered_instrument "
+                        "AND visit = :registered_visit"
+                    ),
+                    bind={
+                        "dataset_ids": dataset_ids,
+                        "registered_instrument": registration.instrument,
+                        "registered_visit": registration.visit,
+                    },
                 )
             ]
         }
@@ -69,5 +99,12 @@ class DaxObsCoreAdapter:
             access_token=self._access_token,
         )
         exporter = ObscoreExporter(butler, cfg)
+        unmatched = {str(dataset_id): dataset_id for dataset_id in dataset_ids}
         for record in exporter.iter_records():
-            yield ObsCoreUpsert.model_validate(record)
+            upsert = ObsCoreUpsert.model_validate(record)
+            unmatched.pop(upsert.obs_id, None)
+            yield upsert
+        if unmatched:
+            raise ObsCoreDatasetNotFoundError(
+                tuple(sorted(unmatched.values()))
+            )
